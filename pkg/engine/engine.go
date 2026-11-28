@@ -175,6 +175,8 @@ func (e *Engine) FetchServers(ctx context.Context, provider, country string, max
 				Status:      s.Status,
 				Protocols:   protos,
 				WGPub:       s.WGPub,
+				Latitude:    s.Latitude,
+				Longitude:   s.Longitude,
 				Provider:    "nordvpn",
 			})
 		}
@@ -463,6 +465,9 @@ func (e *Engine) ParseCustomInput(content string, allowPoison bool) ([]CustomSta
 			country = "Unknown"
 		}
 
+		lat, _ := strconv.ParseFloat(strings.TrimSpace(r.Latitude), 64)
+		lng, _ := strconv.ParseFloat(strings.TrimSpace(r.Longitude), 64)
+
 		staged = append(staged, CustomStagedNode{
 			ID:           fmt.Sprintf("node-%d", i+1),
 			Hostname:     r.Domain,
@@ -472,6 +477,8 @@ func (e *Engine) ParseCustomInput(content string, allowPoison bool) ([]CustomSta
 			Port:         500,
 			Architecture: "IKEv2 / WireGuard Dual",
 			Status:       status,
+			Latitude:     lat,
+			Longitude:    lng,
 		})
 	}
 	return staged, nil

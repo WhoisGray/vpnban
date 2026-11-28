@@ -22,7 +22,7 @@ func main() {
 		Height:           880,
 		MinWidth:         960,
 		MinHeight:        640,
-		BackgroundColour: &options.RGBA{R: 11, G: 12, B: 15, A: 255}, // #0B0C0F
+		BackgroundColour: &options.RGBA{R: 11, G: 13, B: 20, A: 255}, // #0b0d14
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},

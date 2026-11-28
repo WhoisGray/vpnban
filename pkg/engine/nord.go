@@ -56,21 +56,23 @@ func (o *nordOpts) seen(name string) {
 }
 
 type nordServer struct {
-	ID       int      `json:"id"`
-	Name     string   `json:"name"`
-	Hostname string   `json:"hostname"`
-	IP       string   `json:"ip"`
-	Load     int      `json:"load"`
-	Status   string   `json:"status"`
-	Code     string   `json:"country_code"`
-	Country  string   `json:"country"`
-	City     string   `json:"city"`
-	Groups   []string `json:"identifier"`
-	Services []string `json:"services"`
-	Tech     []string `json:"technologies"`
-	WGPub    string   `json:"wg_public_key,omitempty"`
-	Version  string   `json:"version,omitempty"`
-	Fallback bool     `json:"gluetun_fallback,omitempty"`
+	ID        int      `json:"id"`
+	Name      string   `json:"name"`
+	Hostname  string   `json:"hostname"`
+	IP        string   `json:"ip"`
+	Load      int      `json:"load"`
+	Status    string   `json:"status"`
+	Code      string   `json:"country_code"`
+	Country   string   `json:"country"`
+	City      string   `json:"city"`
+	Latitude  float64  `json:"latitude,omitempty"`
+	Longitude float64  `json:"longitude,omitempty"`
+	Groups    []string `json:"identifier"`
+	Services  []string `json:"services"`
+	Tech      []string `json:"technologies"`
+	WGPub     string   `json:"wg_public_key,omitempty"`
+	Version   string   `json:"version,omitempty"`
+	Fallback  bool     `json:"gluetun_fallback,omitempty"`
 }
 
 type nordHit struct {
@@ -953,11 +955,15 @@ type rawServer struct {
 	Load      int    `json:"load"`
 	Status    string `json:"status"`
 	Locations []struct {
-		Country struct {
+		Latitude  float64 `json:"latitude"`
+		Longitude float64 `json:"longitude"`
+		Country   struct {
 			Name string `json:"name"`
 			Code string `json:"code"`
 			City struct {
-				Name string `json:"name"`
+				Name      string  `json:"name"`
+				Latitude  float64 `json:"latitude"`
+				Longitude float64 `json:"longitude"`
 			} `json:"city"`
 		} `json:"country"`
 	} `json:"locations"`
@@ -994,8 +1000,13 @@ func parseNord(body []byte) ([]nordServer, error) {
 			IP: item.Station, Load: item.Load, Status: item.Status,
 		}
 		if len(item.Locations) > 0 {
-			c := item.Locations[0].Country
+			loc := item.Locations[0]
+			c := loc.Country
 			s.Code, s.Country, s.City = c.Code, c.Name, c.City.Name
+			s.Latitude, s.Longitude = loc.Latitude, loc.Longitude
+			if s.Latitude == 0 && s.Longitude == 0 {
+				s.Latitude, s.Longitude = c.City.Latitude, c.City.Longitude
+			}
 		}
 		for _, g := range item.Groups {
 			if id := strings.ToLower(strings.TrimSpace(g.Identifier)); id != "" {
