@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/whoisGray/vpnban/internal/workers"
 )
 
 type Entry struct {
@@ -115,6 +117,8 @@ func ParseInputContent(content string) ([]Entry, []Probe, string, error) {
 	return nil, nil, "", fmt.Errorf("unrecognized format")
 }
 
+var hostSeparators = strings.NewReplacer(",", " ", ";", " ")
+
 func ReadHostList(text string) []Entry {
 	var out []Entry
 	seen := map[string]bool{}
@@ -126,7 +130,7 @@ func ReadHostList(text string) []Entry {
 		if i := strings.Index(line, "#"); i >= 0 {
 			line = strings.TrimSpace(line[:i])
 		}
-		line = strings.NewReplacer(",", " ", ";", " ").Replace(line)
+		line = hostSeparators.Replace(line)
 		for _, token := range strings.Fields(line) {
 			host, ok := NormalizeHost(token)
 			if !ok || seen[host] {
@@ -342,7 +346,7 @@ func Discover(domains []Entry, dnsAddr string, conc int, allowPoison bool) []Res
 	}
 	var done atomic.Int64
 	total := len(domains)
-	return parallel(domains, conc, func(item Entry) Resolved {
+	return workers.Map(domains, workers.Configure(conc, workers.FileLimit), func(item Entry) Resolved {
 		row := Resolved{Entry: item}
 		if ip, ok := literalIPv4(item.Domain); ok {
 			addr := netip.MustParseAddr(ip)
@@ -417,7 +421,7 @@ func Scan(items []Probe, conc int, ikeUser, remoteID string, ikeTimeout, tcpTime
 	total := len(items)
 	prime, _ := new(big.Int).SetString(modp2048, 16)
 	warmIKE(prime, 32)
-	return parallel(items, conc, func(item Probe) Probe {
+	return workers.Map(items, workers.Configure(conc, workers.FileLimit), func(item Probe) Probe {
 		type sample struct {
 			ms int
 			ok bool

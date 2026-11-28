@@ -317,9 +317,7 @@ func runGluetun(o gluetunOpts) error {
 		h := probeGluetunTarget(ctx, pool, prime, t, scan, o)
 		mu.Lock()
 		done++
-		if done%64 == 0 || done == len(targets) {
-			progress(name, int64(done), int64(len(targets)))
-		}
+		progress(name, int64(done), int64(len(targets)))
 		mu.Unlock()
 		return h
 	})

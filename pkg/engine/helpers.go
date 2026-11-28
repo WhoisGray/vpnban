@@ -11,12 +11,17 @@ import (
 	"sort"
 	"strconv"
 	"sync"
-	"sync/atomic"
+
+	"github.com/whoisGray/vpnban/internal/workers"
 )
 
 var progressMu sync.Mutex
 
 func progress(label string, n, total int64) {
+	// Limit terminal writes to roughly one per percentage point on large lists.
+	if n != total && n%max(1, (total+99)/100) != 0 {
+		return
+	}
 	progressMu.Lock()
 	fmt.Fprintf(os.Stderr, "\r%s %d/%d", label, n, total)
 	if n == total {
@@ -26,33 +31,7 @@ func progress(label string, n, total int64) {
 }
 
 func parallel[T any, R any](items []T, n int, fn func(T) R) []R {
-	if len(items) == 0 {
-		return nil
-	}
-	if n < 1 {
-		n = 1
-	}
-	if n > len(items) {
-		n = len(items)
-	}
-	out := make([]R, len(items))
-	var idx atomic.Int64
-	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				i := int(idx.Add(1) - 1)
-				if i >= len(items) {
-					return
-				}
-				out[i] = fn(items[i])
-			}
-		}()
-	}
-	wg.Wait()
-	return out
+	return workers.Map(items, workers.Policy{Limit: n}, fn)
 }
 
 func literalIPv4(host string) (string, bool) {

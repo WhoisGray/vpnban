@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/whoisGray/vpnban/internal/workers"
 )
 
 // version is overwritten by the release build with -X main.version=v1.0.0.
@@ -72,7 +74,7 @@ func runScanCLI(args []string) int {
 	}
 	file := flags.String("file", "", "servers.json, a text file of hosts (one per line), or vpnban-results.json")
 	phase := flags.String("phase", "", "1 discover, 2 probe, all both. Empty: phase 2 when no file, both when the file is a catalog")
-	conc := flags.Int("c", defaultWorkers(80), "number of concurrent workers (automatic by default)")
+	conc := flags.Int("c", 0, "concurrent workers (0 adjusts automatically during the scan)")
 	dnsAddr := flags.String("dns", "1.1.1.1:53", "DNS server")
 	ikeTimeout := flags.Duration("ike-timeout", 1000*time.Millisecond, "IKEv2 timeout")
 	tcpTimeout := flags.Duration("tcp-timeout", 1200*time.Millisecond, "TCP connect timeout")
@@ -153,11 +155,8 @@ func runScanCLI(args []string) int {
 			nord.seen(f.Name)
 			gluetun.seen(f.Name)
 		})
-		workers := defaultWorkers(32)
-		if nord.saw["c"] {
-			workers = max(1, *conc)
-		}
-		nord.conc, gluetun.conc = workers, workers
+		nord.conc = workers.Configure(*conc, workers.ProviderLimit)
+		gluetun.conc = nord.conc
 
 		var err error
 		switch {
@@ -218,7 +217,7 @@ func runScanCLI(args []string) int {
 			return 2
 		}
 		domains := uniqueDomains(entries)
-		fmt.Fprintf(os.Stderr, "🔍 phase 1: resolving %d domains via %s with %d workers\n", len(domains), *dnsAddr, *conc)
+		fmt.Fprintf(os.Stderr, "🔍 phase 1: resolving %d domains via %s with %s workers\n", len(domains), *dnsAddr, workers.Configure(*conc, workers.FileLimit))
 		found = discover(domains, *dnsAddr, *conc, *allowPoison)
 		poisonOnly := 0
 		public := 0
@@ -251,7 +250,7 @@ func runScanCLI(args []string) int {
 		}
 		return 1
 	}
-	fmt.Fprintf(os.Stderr, "📡 phase 2: probing %d addresses, concurrency %d\n", len(saved), *conc)
+	fmt.Fprintf(os.Stderr, "📡 phase 2: probing %d addresses, concurrency %s\n", len(saved), workers.Configure(*conc, workers.FileLimit))
 	probes := scan(saved, *conc, *ikeUser, *ikeID, *ikeTimeout, *tcpTimeout)
 	sortProbes(probes)
 	writeAll(*jsonOut, *xlsxOut, *csvOut, entries, probes, found)
@@ -335,6 +334,8 @@ func loadInput(path string) ([]entry, []probe, string, error) {
 	return nil, nil, "", fmt.Errorf("unrecognized file format")
 }
 
+var hostSeparators = strings.NewReplacer(",", " ", ";", " ")
+
 // readHostList reads a text file like server.txt: one domain or IPv4 per line.
 // Blank lines and # comments are ignored. Several hosts on one line may be separated by spaces or commas.
 func readHostList(text string) []entry {
@@ -348,7 +349,7 @@ func readHostList(text string) []entry {
 		if i := strings.Index(line, "#"); i >= 0 {
 			line = strings.TrimSpace(line[:i])
 		}
-		line = strings.NewReplacer(",", " ", ";", " ").Replace(line)
+		line = hostSeparators.Replace(line)
 		for _, token := range strings.Fields(line) {
 			host, ok := normalizeHost(token)
 			if !ok || seen[host] {
@@ -567,7 +568,7 @@ func discover(domains []entry, dnsAddr string, conc int, allowPoison bool) []res
 	}
 	var done atomic.Int64
 	total := len(domains)
-	return parallel(domains, conc, func(item entry) resolved {
+	return workers.Map(domains, workers.Configure(conc, workers.FileLimit), func(item entry) resolved {
 		row := resolved{entry: item}
 		if ip, ok := literalIPv4(item.Domain); ok {
 			addr := netip.MustParseAddr(ip)
@@ -670,7 +671,7 @@ func scan(items []probe, conc int, ikeUser, remoteID string, ikeTimeout, tcpTime
 	total := len(items)
 	prime, _ := new(big.Int).SetString(modp2048, 16)
 	warmIKE(prime, 32)
-	return parallel(items, conc, func(item probe) probe {
+	return workers.Map(items, workers.Configure(conc, workers.FileLimit), func(item probe) probe {
 		type sample struct {
 			ms int
 			ok bool
@@ -1007,42 +1008,16 @@ func summarize(probes []probe) {
 var progressMu sync.Mutex
 
 func progress(label string, n, total int64) {
+	// Limit terminal writes to roughly one per percentage point on large lists.
+	if n != total && n%max(1, (total+99)/100) != 0 {
+		return
+	}
 	progressMu.Lock()
 	fmt.Fprintf(os.Stderr, "\r%s %d/%d", label, n, total)
 	if n == total {
 		fmt.Fprintln(os.Stderr)
 	}
 	progressMu.Unlock()
-}
-
-func parallel[T any, R any](items []T, n int, fn func(T) R) []R {
-	if len(items) == 0 {
-		return nil
-	}
-	if n < 1 {
-		n = 1
-	}
-	if n > len(items) {
-		n = len(items)
-	}
-	out := make([]R, len(items))
-	var idx atomic.Int64
-	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				i := int(idx.Add(1) - 1)
-				if i >= len(items) {
-					return
-				}
-				out[i] = fn(items[i])
-			}
-		}()
-	}
-	wg.Wait()
-	return out
 }
 
 func literalIPv4(host string) (string, bool) {

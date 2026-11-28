@@ -246,7 +246,7 @@ In custom-file discovery, if DNS returns only private addresses, vpnban stops by
 | `-offline` | `false` | Include NordVPN servers not marked online |
 | `-refresh` | `false` | Download the selected provider catalog again |
 | `-ttl` | `6h` | Selected provider cache lifetime |
-| `-c` | Automatic | Concurrent workers; OpenWrt uses 2 per CPU (4–16), elsewhere 80 for file scans and 32 for provider scans |
+| `-c` | Automatic | Omit or use 0 for adaptive workers. The pool grows or shrinks based on completed tasks per second, up to 80 for files or 64 for providers. OpenWrt caps the pool at 4–16 depending on CPU count. A positive value sets a fixed budget. |
 | `-ike-timeout` | `1s` | IKEv2 timeout |
 | `-tcp-timeout` | `1200ms`; NordVPN: `1s` | TCP timeout |
 | `-ike-user` | Mode-dependent | IKE_AUTH user identity |

@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/whoisGray/vpnban/internal/workers"
 )
 
 const (
@@ -32,7 +34,7 @@ type nordOpts struct {
 	refresh                                                       bool
 	ttl                                                           time.Duration
 	limit                                                         int
-	conc                                                          int
+	conc                                                          workers.Policy
 	country                                                       string
 	maxLoad                                                       int
 	offline                                                       bool
@@ -235,7 +237,7 @@ func scanNord(ctx context.Context, o nordOpts) (providerScan, error) {
 	if o.limit > 0 && len(filtered) > o.limit {
 		filtered = filtered[:o.limit]
 	}
-	fmt.Fprintf(os.Stderr, "nord: %d servers from %s (%s), probing %d (%s), workers %d\n",
+	fmt.Fprintf(os.Stderr, "nord: %d servers from %s (%s), probing %d (%s), workers %s\n",
 		len(list), source, fetched.Format(time.RFC3339), len(filtered), o.scan.label(), o.conc)
 	fmt.Fprintln(os.Stderr, o.scan.portLine())
 
@@ -245,7 +247,7 @@ func scanNord(ctx context.Context, o nordOpts) (providerScan, error) {
 	}
 	var pool *udpPool
 	if o.scan.needsUDP() {
-		poolN := o.conc / 8
+		poolN := min(o.conc.Limit, len(filtered)) / 8
 		if poolN < 4 {
 			poolN = 4
 		}
@@ -258,13 +260,11 @@ func scanNord(ctx context.Context, o nordOpts) (providerScan, error) {
 
 	done := 0
 	var mu sync.Mutex
-	hits := parallel(filtered, o.conc, func(s nordServer) nordHit {
+	hits := workers.Map(filtered, o.conc, func(s nordServer) nordHit {
 		h := probeServer(ctx, pool, prime, s, o)
 		mu.Lock()
 		done++
-		if done%64 == 0 || done == len(filtered) {
-			progress("nord", int64(done), int64(len(filtered)))
-		}
+		progress("nord", int64(done), int64(len(filtered)))
 		mu.Unlock()
 		return h
 	})
@@ -285,8 +285,9 @@ func retryIKE(ctx context.Context, prime *big.Int, hits []nordHit, o nordOpts) [
 		return hits
 	}
 	fmt.Fprintf(os.Stderr, "retry IKEv2 on %d silent servers\n", len(idx))
-	conc := min(o.conc, max(8, min(16, o.conc/2)))
-	parallel(idx, conc, func(i int) int {
+	conc := o.conc
+	conc.Limit = min(conc.Limit, max(8, min(16, conc.Limit/2)))
+	workers.Map(idx, conc, func(i int) int {
 		if ctx.Err() != nil {
 			return 0
 		}

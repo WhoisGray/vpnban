@@ -120,7 +120,7 @@ func (s *guiServer) handleProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	results, err := s.eng.ProbeServers(context.Background(), req.Servers, req.Protocols, func(ev engine.ProbeEvent) {
+	results, err := s.eng.ProbeServers(r.Context(), req.Servers, req.Protocols, func(ev engine.ProbeEvent) {
 		s.broadcastEvent(ev)
 	})
 

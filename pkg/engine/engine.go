@@ -13,7 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
+
+	"github.com/whoisGray/vpnban/internal/workers"
 	"time"
 )
 
@@ -84,6 +85,7 @@ type CustomStagedNode struct {
 }
 
 type Engine struct {
+	activeCtx    context.Context
 	activeCancel context.CancelFunc
 	mu           sync.Mutex
 }
@@ -240,16 +242,24 @@ func (e *Engine) StopProbe() {
 	defer e.mu.Unlock()
 	if e.activeCancel != nil {
 		e.activeCancel()
-		e.activeCancel = nil
 	}
 }
 
 func (e *Engine) ProbeServers(parentCtx context.Context, servers []UnifiedServer, protos []string, onEvent func(ProbeEvent)) ([]UnifiedResult, error) {
 	ctx, cancel := context.WithCancel(parentCtx)
 	e.mu.Lock()
+	e.activeCtx = ctx
 	e.activeCancel = cancel
 	e.mu.Unlock()
-	defer e.StopProbe()
+	defer func() {
+		cancel()
+		e.mu.Lock()
+		if e.activeCtx == ctx {
+			e.activeCancel = nil
+			e.activeCtx = nil
+		}
+		e.mu.Unlock()
+	}()
 
 	protoStr := "ikev2,wire,openvpn"
 	if len(protos) > 0 {
@@ -260,217 +270,170 @@ func (e *Engine) ProbeServers(parentCtx context.Context, servers []UnifiedServer
 		scan, _ = parseScanProtos("ikev2,wire")
 	}
 
-	pool, err := newUDPPool(4)
-	if err != nil {
-		return nil, err
-	}
-	defer pool.Close()
-
-	prime, _ := new(big.Int).SetString(modp2048, 16)
-	warmIKE(prime, 16)
-
 	total := len(servers)
+	var pool *udpPool
+	if total > 0 && scan.needsUDP() {
+		pool, err = newUDPPool(min(4, total))
+		if err != nil {
+			return nil, err
+		}
+		defer pool.Close()
+	}
+
+	var prime *big.Int
+	if total > 0 && scan.onIKE() {
+		prime, _ = new(big.Int).SetString(modp2048, 16)
+		warmIKE(prime, min(16, total))
+	}
+
 	onEvent(ProbeEvent{
 		Type:    "log",
 		Message: fmt.Sprintf("🚀 Initializing live probe matrix across %d targets (protocols: %s)", total, protoStr),
 		Total:   total,
 	})
 
-	var completed atomic.Int64
 	results := make([]UnifiedResult, total)
-
-	concurrency := 32
-	if concurrency > total {
-		concurrency = total
-	}
-	if concurrency < 1 {
-		concurrency = 1
-	}
-
-	var wg sync.WaitGroup
-	var queue = make(chan int, total)
-	for i := 0; i < total; i++ {
-		queue <- i
-	}
-	close(queue)
-
-	for w := 0; w < concurrency; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range queue {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-				}
-
-				srv := servers[idx]
-				targetIP := srv.IP
-				if targetIP == "" && srv.Hostname != "" {
-					if ips, err := net.LookupIP(srv.Hostname); err == nil && len(ips) > 0 {
-						for _, ip := range ips {
-							if ip4 := ip.To4(); ip4 != nil {
-								targetIP = ip4.String()
-								break
-							}
-						}
-					}
-				}
-
-				if targetIP == "" {
-					res := UnifiedResult{
-						ID:       srv.ID,
-						Server:   srv,
-						Verdict:  "SILENT",
-						PingMS:   0,
-						IKE:      "silent",
-						WG:       "silent",
-						OVPN:     "silent",
-						Details:  "DNS lookup failed",
-						TestedAt: time.Now().Format("15:04:05"),
-					}
-					results[idx] = res
-					doneN := int(completed.Add(1))
-					onEvent(ProbeEvent{
-						Type:     "result",
-						Progress: doneN,
-						Total:    total,
-						Result:   &res,
-						Message:  fmt.Sprintf("[SILENT] %s => DNS lookup failed", srv.Hostname),
-					})
-					continue
-				}
-
-				ns := nordServer{
-					ID:       idx + 1,
-					Name:     srv.Name,
-					Hostname: srv.Hostname,
-					IP:       targetIP,
-					Load:     srv.Load,
-					Country:  srv.Country,
-					Code:     srv.CountryCode,
-					City:     srv.City,
-					WGPub:    srv.WGPub,
-				}
-
-				// Enable protocols to probe based on selection and server capabilities
-				if scan.onWG() && (srv.WGPub != "" || hasProtocol(srv.Protocols, "WireGuard")) {
-					ns.Tech = append(ns.Tech, "wireguard_udp")
-				}
-				if scan.onIKE() && (len(srv.Protocols) == 0 || hasProtocol(srv.Protocols, "IKEv2") || hasProtocol(srv.Protocols, "ike")) {
-					ns.Tech = append(ns.Tech, "ikev2")
-				}
-				if scan.onOUDP() && (len(srv.Protocols) == 0 || hasProtocol(srv.Protocols, "OpenVPN") || hasProtocol(srv.Protocols, "openvpn_udp")) {
-					ns.Tech = append(ns.Tech, "openvpn_udp")
-				}
-				if scan.onOTCP() && (len(srv.Protocols) == 0 || hasProtocol(srv.Protocols, "OpenVPN") || hasProtocol(srv.Protocols, "openvpn_tcp")) {
-					ns.Tech = append(ns.Tech, "openvpn_tcp")
-				}
-
-				if len(ns.Tech) == 0 {
-					res := UnifiedResult{
-						ID:       srv.ID,
-						Server:   srv,
-						Verdict:  "SILENT",
-						PingMS:   0,
-						IKE:      "skip",
-						WG:       "skip",
-						OVPN:     "skip",
-						Details:  "No selected protocol supported by target",
-						TestedAt: time.Now().Format("15:04:05"),
-					}
-					results[idx] = res
-					doneN := int(completed.Add(1))
-					onEvent(ProbeEvent{
-						Type:     "result",
-						Progress: doneN,
-						Total:    total,
-						Result:   &res,
-						Message:  fmt.Sprintf("[SKIP] %s => No matching protocol", srv.Hostname),
-					})
-					continue
-				}
-
-				opts := nordOpts{
-					scan:       scan,
-					ikeTimeout: 1800 * time.Millisecond,
-					tcpTimeout: 1800 * time.Millisecond,
-					ikeUser:    "health@nordvpn.com",
-					ikeID:      "nordvpn.com",
-				}
-				if srv.Provider != "nordvpn" && srv.Provider != "" {
-					opts.ikeUser = "this is health check"
-					opts.ikeID = "ironnodes.com"
-				}
-
-				hit := probeServer(ctx, pool, prime, ns, opts)
-				fresh, fw := scoreHit(hit)
-
-				verdict := "SILENT"
-				if fresh == "yes" || hit.WG == "real" || hit.OUDP == "real" || hit.OTCP == "real" || hit.IKE == "real" {
-					verdict = "REAL"
-				} else if hit.IKEPhase1 == statusOK {
-					verdict = "P1"
-				}
-
-				rtt := hit.rtt()
-				if rtt == 1<<30 || rtt < 0 {
-					rtt = 0
-				}
-				if rtt == 0 {
-					if hit.IKEMS > 0 {
-						rtt = hit.IKEMS
-					} else if hit.WGMS > 0 {
-						rtt = hit.WGMS
-					} else if hit.OUDPMS > 0 {
-						rtt = hit.OUDPMS
-					} else if hit.OTCPMS > 0 {
-						rtt = hit.OTCPMS
-					}
-				}
-
-				res := UnifiedResult{
-					ID:        srv.ID,
-					Server:    srv,
-					Verdict:   verdict,
-					PingMS:    rtt,
-					IKE:       hit.IKE,
-					IKEMS:     hit.IKEMS,
-					IKEPhase1: hit.IKEPhase1,
-					IKEPhase2: hit.IKEPhase2,
-					IKEPort:   hit.IKEPort,
-					WG:        hit.WG,
-					WGMS:      hit.WGMS,
-					OVPN:      hit.OUDP,
-					OVPNMS:    hit.OUDPMS,
-					Firewall:  fw,
-					TestedAt:  time.Now().Format("15:04:05"),
-				}
-				results[idx] = res
-
-				doneN := int(completed.Add(1))
-				onEvent(ProbeEvent{
-					Type:     "result",
-					Progress: doneN,
-					Total:    total,
-					Result:   &res,
-					Message:  fmt.Sprintf("[%s] %s (%s) => %s in %dms", verdict, srv.Hostname, targetIP, verdict, rtt),
-				})
-			}
-		}()
-	}
-
-	wg.Wait()
+	var eventMu sync.Mutex
+	completed := 0
+	workers.Run(ctx, total, workers.Configure(0, workers.ProviderLimit), func(idx int) {
+		res, message := probeUnified(ctx, pool, prime, scan, idx, servers[idx])
+		results[idx] = res
+		eventMu.Lock()
+		completed++
+		onEvent(ProbeEvent{Type: "result", Progress: completed, Total: total, Result: &res, Message: message})
+		eventMu.Unlock()
+	})
 
 	onEvent(ProbeEvent{
 		Type:     "done",
-		Progress: int(completed.Load()),
+		Progress: completed,
 		Total:    total,
-		Message:  fmt.Sprintf("✅ Probing cycle completed: %d nodes audited.", completed.Load()),
+		Message:  fmt.Sprintf("✅ Probing cycle completed: %d nodes audited.", completed),
 	})
 
-	return results, nil
+	return results[:completed], nil
+}
+
+func probeUnified(ctx context.Context, pool *udpPool, prime *big.Int, scan scanProtos, idx int, srv UnifiedServer) (UnifiedResult, string) {
+	targetIP := srv.IP
+	if targetIP == "" && srv.Hostname != "" {
+		if ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", srv.Hostname); err == nil && len(ips) > 0 {
+			targetIP = ips[0].String()
+		}
+	}
+
+	if targetIP == "" {
+		res := UnifiedResult{
+			ID:       srv.ID,
+			Server:   srv,
+			Verdict:  "SILENT",
+			PingMS:   0,
+			IKE:      "silent",
+			WG:       "silent",
+			OVPN:     "silent",
+			Details:  "DNS lookup failed",
+			TestedAt: time.Now().Format("15:04:05"),
+		}
+		return res, fmt.Sprintf("[SILENT] %s => DNS lookup failed", srv.Hostname)
+	}
+
+	ns := nordServer{
+		ID:       idx + 1,
+		Name:     srv.Name,
+		Hostname: srv.Hostname,
+		IP:       targetIP,
+		Load:     srv.Load,
+		Country:  srv.Country,
+		Code:     srv.CountryCode,
+		City:     srv.City,
+		WGPub:    srv.WGPub,
+	}
+
+	// Enable protocols to probe based on selection and server capabilities
+	if scan.onWG() && (srv.WGPub != "" || hasProtocol(srv.Protocols, "WireGuard")) {
+		ns.Tech = append(ns.Tech, "wireguard_udp")
+	}
+	if scan.onIKE() && (len(srv.Protocols) == 0 || hasProtocol(srv.Protocols, "IKEv2") || hasProtocol(srv.Protocols, "ike")) {
+		ns.Tech = append(ns.Tech, "ikev2")
+	}
+	if scan.onOUDP() && (len(srv.Protocols) == 0 || hasProtocol(srv.Protocols, "OpenVPN") || hasProtocol(srv.Protocols, "openvpn_udp")) {
+		ns.Tech = append(ns.Tech, "openvpn_udp")
+	}
+	if scan.onOTCP() && (len(srv.Protocols) == 0 || hasProtocol(srv.Protocols, "OpenVPN") || hasProtocol(srv.Protocols, "openvpn_tcp")) {
+		ns.Tech = append(ns.Tech, "openvpn_tcp")
+	}
+
+	if len(ns.Tech) == 0 {
+		res := UnifiedResult{
+			ID:       srv.ID,
+			Server:   srv,
+			Verdict:  "SILENT",
+			PingMS:   0,
+			IKE:      "skip",
+			WG:       "skip",
+			OVPN:     "skip",
+			Details:  "No selected protocol supported by target",
+			TestedAt: time.Now().Format("15:04:05"),
+		}
+		return res, fmt.Sprintf("[SKIP] %s => No matching protocol", srv.Hostname)
+	}
+
+	opts := nordOpts{
+		scan:       scan,
+		ikeTimeout: 1800 * time.Millisecond,
+		tcpTimeout: 1800 * time.Millisecond,
+		ikeUser:    "health@nordvpn.com",
+		ikeID:      "nordvpn.com",
+	}
+	if srv.Provider != "nordvpn" && srv.Provider != "" {
+		opts.ikeUser = "this is health check"
+		opts.ikeID = "ironnodes.com"
+	}
+
+	hit := probeServer(ctx, pool, prime, ns, opts)
+	fresh, fw := scoreHit(hit)
+
+	verdict := "SILENT"
+	if fresh == "yes" || hit.WG == "real" || hit.OUDP == "real" || hit.OTCP == "real" || hit.IKE == "real" {
+		verdict = "REAL"
+	} else if hit.IKEPhase1 == statusOK {
+		verdict = "P1"
+	}
+
+	rtt := hit.rtt()
+	if rtt == 1<<30 || rtt < 0 {
+		rtt = 0
+	}
+	if rtt == 0 {
+		if hit.IKEMS > 0 {
+			rtt = hit.IKEMS
+		} else if hit.WGMS > 0 {
+			rtt = hit.WGMS
+		} else if hit.OUDPMS > 0 {
+			rtt = hit.OUDPMS
+		} else if hit.OTCPMS > 0 {
+			rtt = hit.OTCPMS
+		}
+	}
+
+	res := UnifiedResult{
+		ID:        srv.ID,
+		Server:    srv,
+		Verdict:   verdict,
+		PingMS:    rtt,
+		IKE:       hit.IKE,
+		IKEMS:     hit.IKEMS,
+		IKEPhase1: hit.IKEPhase1,
+		IKEPhase2: hit.IKEPhase2,
+		IKEPort:   hit.IKEPort,
+		WG:        hit.WG,
+		WGMS:      hit.WGMS,
+		OVPN:      hit.OUDP,
+		OVPNMS:    hit.OUDPMS,
+		Firewall:  fw,
+		TestedAt:  time.Now().Format("15:04:05"),
+	}
+	return res, fmt.Sprintf("[%s] %s (%s) => %s in %dms", verdict, srv.Hostname, targetIP, verdict, rtt)
 }
 
 func (e *Engine) ParseCustomInput(content string, allowPoison bool) ([]CustomStagedNode, error) {
@@ -480,7 +443,7 @@ func (e *Engine) ParseCustomInput(content string, allowPoison bool) ([]CustomSta
 	}
 
 	domains := UniqueDomains(entries)
-	resolved := Discover(domains, "1.1.1.1:53", 16, allowPoison)
+	resolved := Discover(domains, "1.1.1.1:53", 0, allowPoison)
 
 	var staged []CustomStagedNode
 	for i, r := range resolved {

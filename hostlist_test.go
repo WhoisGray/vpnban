@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,4 +126,19 @@ func domainsOf(entries []entry) []string {
 		out[i] = item.Domain
 	}
 	return out
+}
+
+func BenchmarkReadHostList(b *testing.B) {
+	var input strings.Builder
+	for i := 0; i < 4096; i++ {
+		fmt.Fprintf(&input, "host-%d.example.test\n", i)
+	}
+	text := input.String()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := len(readHostList(text)); got != 4096 {
+			b.Fatalf("parsed %d hosts", got)
+		}
+	}
 }

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/whoisGray/vpnban/internal/workers"
 )
 
 const gluetunBase = "https://raw.githubusercontent.com/qdm12/gluetun-servers/main/pkg/servers/"
@@ -32,7 +34,8 @@ type gluetunOpts struct {
 	name, country, proto, ikeUser, ikeID, jsonPath, csvPath, xlsxPath string
 	refresh                                                           bool
 	ttl, ikeTimeout, tcpTimeout                                       time.Duration
-	limit, conc                                                       int
+	limit                                                             int
+	conc                                                              workers.Policy
 	saw                                                               map[string]bool
 }
 
@@ -299,14 +302,14 @@ func scanGluetun(ctx context.Context, o gluetunOpts) (providerScan, error) {
 		return providerScan{}, err
 	}
 	targets := gluetunTargets(name, c.Servers, o.country, scan, o.limit, o.ikeID)
-	fmt.Fprintf(os.Stderr, "%s: %d catalog entries from %s (%s), probing %d endpoints (%s), workers %d\n", name, len(c.Servers), source, fetched.Format(time.RFC3339), len(targets), scan.label(), o.conc)
+	fmt.Fprintf(os.Stderr, "%s: %d catalog entries from %s (%s), probing %d endpoints (%s), workers %s\n", name, len(c.Servers), source, fetched.Format(time.RFC3339), len(targets), scan.label(), o.conc)
 	prime, _ := new(big.Int).SetString(modp2048, 16)
 	if scan.onIKE() {
 		warmIKE(prime, 32)
 	}
 	var pool *udpPool
 	if scan.needsUDP() {
-		poolN := o.conc / 8
+		poolN := min(o.conc.Limit, len(targets)) / 8
 		if poolN < 4 {
 			poolN = 4
 		}
@@ -318,13 +321,11 @@ func scanGluetun(ctx context.Context, o gluetunOpts) (providerScan, error) {
 	}
 	var mu sync.Mutex
 	done := 0
-	hits := parallel(targets, o.conc, func(t gluetunTarget) nordHit {
+	hits := workers.Map(targets, o.conc, func(t gluetunTarget) nordHit {
 		h := probeGluetunTarget(ctx, pool, prime, t, scan, o)
 		mu.Lock()
 		done++
-		if done%64 == 0 || done == len(targets) {
-			progress(name, int64(done), int64(len(targets)))
-		}
+		progress(name, int64(done), int64(len(targets)))
 		mu.Unlock()
 		return h
 	})

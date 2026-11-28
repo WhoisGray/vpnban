@@ -205,9 +205,7 @@ func runNord(o nordOpts) error {
 		h := probeServer(ctx, pool, prime, s, o)
 		mu.Lock()
 		done++
-		if done%64 == 0 || done == len(filtered) {
-			progress("nord", int64(done), int64(len(filtered)))
-		}
+		progress("nord", int64(done), int64(len(filtered)))
 		mu.Unlock()
 		return h
 	})

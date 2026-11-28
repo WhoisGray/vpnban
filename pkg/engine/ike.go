@@ -92,20 +92,24 @@ type ikeMaterial struct {
 }
 
 var (
-	ikeMat  []ikeMaterial
-	ikeMatN atomic.Uint32
+	ikeMatMu sync.RWMutex
+	ikeMat   []ikeMaterial
+	ikeMatN  atomic.Uint32
 )
 
 func warmIKE(prime *big.Int, n int) {
 	if n < 1 {
 		n = 1
 	}
+	ikeMatMu.Lock()
+	defer ikeMatMu.Unlock()
 	if len(ikeMat) >= n {
 		return
 	}
 	mat := make([]ikeMaterial, n)
 	var wg sync.WaitGroup
-	for i := range mat {
+	copy(mat, ikeMat)
+	for i := len(ikeMat); i < n; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -132,10 +136,13 @@ func newIKEMaterial(prime *big.Int) ikeMaterial {
 }
 
 func takeIKE(prime *big.Int) (*big.Int, []byte) {
+	ikeMatMu.RLock()
 	if n := len(ikeMat); n > 0 {
-		m := ikeMat[int(ikeMatN.Add(1)-1)%n]
+		m := ikeMat[(ikeMatN.Add(1)-1)%uint32(n)]
+		ikeMatMu.RUnlock()
 		return m.priv, m.ke
 	}
+	ikeMatMu.RUnlock()
 	m := newIKEMaterial(prime)
 	return m.priv, m.ke
 }

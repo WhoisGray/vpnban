@@ -9,6 +9,8 @@ import (
 	"os/signal"
 	"sort"
 	"time"
+
+	"github.com/whoisGray/vpnban/internal/workers"
 )
 
 var errNordLoad = errors.New("-load must be between 0 and 100")
@@ -79,15 +81,15 @@ func runAllProviders(nord nordOpts, gluetun gluetunOpts) error {
 	}
 	names := append([]string{"nordvpn"}, gluetunProviders...)
 	// Share the endpoint worker budget across active providers.
-	workers := min(4, nord.conc)
-	nord.conc /= workers
+	providerCount := min(4, nord.conc.Limit)
+	nord.conc.Limit /= providerCount
 	gluetun.conc = nord.conc
 
 	type outcome struct {
 		scan providerScan
 		err  error
 	}
-	results := parallel(names, workers, func(name string) outcome {
+	results := workers.Map(names, workers.Policy{Limit: providerCount}, func(name string) outcome {
 		if err := ctx.Err(); err != nil {
 			return outcome{err: err}
 		}
