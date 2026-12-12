@@ -25,6 +25,7 @@ import (
 
 const (
 	nordAPI      = "https://api.nordvpn.com/v1/servers"
+	nordMirror   = "https://raw.githubusercontent.com/WhoisGray/vpnban/main/data/nord-servers.json"
 	nordPage     = 1000
 	nordWorkers  = 8
 	cacheVersion = 1
@@ -752,12 +753,23 @@ func loadNord(ctx context.Context, refresh bool, ttl time.Duration) ([]nordServe
 	}
 	list, err := fetchNord(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", time.Time{}, ctx.Err()
+		}
+		fmt.Fprintf(os.Stderr, "Nord API failed (%v); trying GitHub snapshot\n", err)
+		mirror, mirrorErr := fetchNordMirror(ctx)
+		if mirrorErr == nil && len(mirror) > 0 {
+			if cacheErr := writeNordCache(path, mirror); cacheErr != nil {
+				fmt.Fprintf(os.Stderr, "not caching GitHub snapshot: %v\n", cacheErr)
+			}
+			return mirror, "GitHub snapshot", time.Now().UTC(), nil
+		}
+		if mirrorErr != nil {
+			fmt.Fprintf(os.Stderr, "GitHub snapshot failed (%v); trying stale cache\n", mirrorErr)
+		}
 		if list, fetched, ok := readNordCache(path, 365*24*time.Hour, time.Now()); ok {
 			fmt.Fprintf(os.Stderr, "download failed (%v); using stale cache\n", err)
 			return list, nordCacheSource(list, "stale "+path), fetched, nil
-		}
-		if ctx.Err() != nil {
-			return nil, "", time.Time{}, ctx.Err()
 		}
 		fmt.Fprintf(os.Stderr, "Nord API failed (%v); trying gluetun-servers fallback\n", err)
 		catalog, fallbackErr := fetchGluetun(ctx, "nordvpn")
@@ -777,6 +789,35 @@ func loadNord(ctx context.Context, refresh bool, ttl time.Duration) ([]nordServe
 		fmt.Fprintf(os.Stderr, "not caching: %v\n", err)
 	}
 	return list, "download", time.Now().UTC(), nil
+}
+
+func fetchNordMirror(ctx context.Context) ([]nordServer, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, nordMirror, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "vpnban/"+version)
+	resp, err := nordClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &statusErr{code: resp.StatusCode}
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return nil, err
+	}
+	list, err := parseNord(body)
+	if err != nil {
+		return nil, err
+	}
+	if len(list) == 0 {
+		return nil, errors.New("GitHub snapshot contains no servers")
+	}
+	return list, nil
 }
 
 func nordCachePath() (string, error) {
