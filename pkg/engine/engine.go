@@ -445,7 +445,7 @@ func (e *Engine) ParseCustomInput(content string, allowPoison bool) ([]CustomSta
 	}
 
 	domains := UniqueDomains(entries)
-	resolved := Discover(domains, "1.1.1.1:53", 0, allowPoison)
+	resolved := Discover(domains, "auto", 0, allowPoison)
 
 	var staged []CustomStagedNode
 	for i, r := range resolved {

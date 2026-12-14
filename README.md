@@ -230,7 +230,7 @@ NordVPN discovery is cached under `~/.cache/nordike` for six hours by default. W
 
 In custom-file discovery, if DNS returns only private addresses, vpnban stops by default. Check your VPN and resolver settings before retrying. `-allow-poisoned` overrides this safeguard when that behavior is intentional.
 
-On networks that forge DNS answers, resolve over HTTPS instead: `-dns https://1.1.1.1/dns-query`. Probes also resist forged replies: one is resent once if nothing comes back by half the timeout, and an IKEv2 or OpenVPN reply that fails validation is recorded as a decoy while the probe keeps waiting for the real server's reply. In the terminal menu, choose **Heavy filtering** to get longer timeouts (and DoH for file scans).
+DNS answers are fetched over HTTPS by default, because plain DNS is easy to forge. Every resolver in the `-dns` list is tested once at the start; blocked ones are dropped, and if no DoH server is reachable vpnban warns you and falls back to plain DNS. Probes also resist forged replies: one is resent once if nothing comes back by half the timeout, and an IKEv2 or OpenVPN reply that fails validation is recorded as a decoy while the probe keeps waiting for the real server's reply. A busy server's IKEv2 cookie challenge is answered instead of being reported as fake. After a provider scan the 20 fastest verified servers are pinged three more times; the table shows the median as **Ping** and the answered share as **Stable** (`ike_stable` in the reports). In the terminal menu, choose **Heavy filtering** to get longer timeouts.
 
 ## Options
 
@@ -255,7 +255,7 @@ On networks that forge DNS answers, resolve over HTTPS instead: `-dns https://1.
 | `-ike-id` | Mode-dependent | IKE_AUTH remote identity |
 | `-file` | — | Input catalog, host list, or saved results |
 | `-phase` | Automatic | `1` discovery, `2` probing, `all` both |
-| `-dns` | `1.1.1.1:53` | Discovery DNS resolver, or a DNS-over-HTTPS URL such as `https://1.1.1.1/dns-query` |
+| `-dns` | `auto` | `auto` tries four DNS-over-HTTPS servers, then plain DNS if all are blocked. Or your own comma list, tried in order: `https://1.1.1.1/dns-query,8.8.8.8:53` |
 | `-allow-poisoned` | `false` | Continue despite private DNS answers |
 | `-json`, `-csv`, `-xlsx` | Mode-dependent | Report paths |
 | `-version` | — | Print version and exit |

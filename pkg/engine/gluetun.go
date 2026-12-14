@@ -303,6 +303,9 @@ func scanGluetun(ctx context.Context, o GluetunOpts) (ProviderScan, error) {
 		progress("🌐 "+name, done.Add(1), int64(len(targets)), &live, hitLabel(h))
 		return h
 	})
+	if scan.onIKE() {
+		refineIKE(ctx, prime, hits, o.IKETimeout)
+	}
 	return ProviderScan{hits: hits, source: "gluetun-servers/" + name + " (" + source + ")", fetched: fetched}, nil
 }
 

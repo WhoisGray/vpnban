@@ -2,7 +2,6 @@ package engine
 
 import (
 	"cmp"
-	"context"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -347,10 +346,7 @@ func UniqueDomains(entries []Entry) []Entry {
 }
 
 func Discover(domains []Entry, dnsAddr string, conc int, allowPoison bool) []Resolved {
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial:     resolverDial(dnsAddr),
-	}
+	chain := newDNSChain(dnsAddr)
 	var done atomic.Int64
 	var t tally
 	total := len(domains)
@@ -380,9 +376,7 @@ func Discover(domains []Entry, dnsAddr string, conc int, allowPoison bool) []Res
 			note(row)
 			return row
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		ips, err := resolver.LookupNetIP(ctx, "ip4", item.Domain)
-		cancel()
+		ips, err := chain.lookup(item.Domain)
 		if err != nil {
 			row.Err = err.Error()
 		} else {

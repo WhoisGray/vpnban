@@ -68,7 +68,9 @@ func TestOVPNRealReplyBeatsDecoy(t *testing.T) {
 	}
 }
 
-func TestDoHResolver(t *testing.T) {
+// dohTestServer answers every query with one A record, 203.0.113.7.
+func dohTestServer(t *testing.T) string {
+	t.Helper()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q, _ := io.ReadAll(r.Body)
 		if r.Header.Get("Content-Type") != "application/dns-message" || len(q) < 12 {
@@ -87,16 +89,56 @@ func TestDoHResolver(t *testing.T) {
 		w.Header().Set("Content-Type", "application/dns-message")
 		_, _ = w.Write(msg)
 	}))
-	defer srv.Close()
 	old := dohClient
 	dohClient = srv.Client()
-	defer func() { dohClient = old }()
+	t.Cleanup(func() { srv.Close(); dohClient = old })
+	return srv.URL
+}
 
-	r := &net.Resolver{PreferGo: true, Dial: resolverDial(srv.URL)}
+func TestDNSChainSkipsBlockedResolver(t *testing.T) {
+	url := dohTestServer(t)
+	// The first resolver is unreachable, like a blocked DoH server.
+	c := newDNSChain("https://127.0.0.1:1/dns-query, " + url)
+	ips, err := c.lookup("example.test")
+	if err != nil || len(ips) != 1 || ips[0].String() != "203.0.113.7" {
+		t.Fatalf("ips=%v err=%v", ips, err)
+	}
+	if len(c.live) != 1 {
+		t.Fatalf("blocked resolver kept: %d live", len(c.live))
+	}
+}
+
+func TestDoHResolver(t *testing.T) {
+	r := &net.Resolver{PreferGo: true, Dial: resolverDial(dohTestServer(t))}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	ips, err := r.LookupNetIP(ctx, "ip4", "example.test")
 	if err != nil || len(ips) != 1 || ips[0].String() != "203.0.113.7" {
 		t.Fatalf("ips=%v err=%v", ips, err)
+	}
+}
+
+func TestIKECookieRoundTrip(t *testing.T) {
+	prime, _ := new(big.Int).SetString(modp2048, 16)
+	_, spii, _, plain := buildSAInitPacket(prime)
+	cookie := []byte("prove-your-address")
+	// A server's cookie challenge: our SPIi, zero SPIr, one Notify(COOKIE) payload.
+	reply := make([]byte, 28)
+	copy(reply, spii)
+	reply[16], reply[17], reply[18], reply[19] = 41, 0x20, 34, 0x20
+	reply = append(reply, 0, 0, 0, byte(8+len(cookie)), 0, 0, 0x40, 0x06)
+	reply = append(reply, cookie...)
+	if got := ikeCookie(reply); string(got) != string(cookie) {
+		t.Fatalf("cookie = %q", got)
+	}
+	if ikeCookie(plain) != nil {
+		t.Fatal("a request is not a cookie challenge")
+	}
+	again := withIKECookie(plain, cookie)
+	if again[16] != 41 || int(binary.BigEndian.Uint32(again[24:28])) != len(again) || again[28] != 33 {
+		t.Fatalf("bad header: next=%d len=%d first-next=%d", again[16], len(again), again[28])
+	}
+	if string(again[36:36+len(cookie)]) != string(cookie) || string(again[36+len(cookie):]) != string(plain[28:]) {
+		t.Fatal("cookie or original payloads misplaced")
 	}
 }

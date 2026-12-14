@@ -204,6 +204,43 @@ func buildSAInitPacket(prime *big.Int) (priv *big.Int, spii, ni, plain []byte) {
 	return priv, spii, ni, plain
 }
 
+const ikeNotifyCookie = 16390
+
+// ikeCookie returns the cookie from an IKE_SA_INIT reply that carries only a
+// COOKIE notify with a zero responder SPI, else nil.
+func ikeCookie(r []byte) []byte {
+	if len(r) < 28 || !bytes.Equal(r[8:16], make([]byte, 8)) {
+		return nil
+	}
+	next, off := r[16], 28
+	for next != 0 && off+4 <= len(r) {
+		plen := int(binary.BigEndian.Uint16(r[off+2 : off+4]))
+		if plen < 4 || off+plen > len(r) {
+			return nil
+		}
+		// Notify payload: protocol, SPI size, 2-byte type, then SPI and data.
+		if d := r[off+4 : off+plen]; next == 41 && len(d) > 4 && binary.BigEndian.Uint16(d[2:4]) == ikeNotifyCookie {
+			if spi := int(d[1]); 4+spi < len(d) {
+				return d[4+spi:]
+			}
+		}
+		next, off = r[off], off+plen
+	}
+	return nil
+}
+
+// withIKECookie rebuilds an IKE_SA_INIT request with N(COOKIE) as its first payload.
+func withIKECookie(plain, cookie []byte) []byte {
+	notify := append([]byte{plain[16], 0}, u16(8+len(cookie))...)
+	notify = append(notify, 0, 0)
+	notify = append(notify, u16(ikeNotifyCookie)...)
+	notify = append(notify, cookie...)
+	out := append(append(append([]byte(nil), plain[:28]...), notify...), plain[28:]...)
+	out[16] = 41
+	binary.BigEndian.PutUint32(out[24:28], uint32(len(out)))
+	return out
+}
+
 // probeIKEEndpoint checks both IKEv2 phases on one port.
 func probeIKEEndpoint(ip string, port int, prime *big.Int, ikeUser, remoteID string, timeout time.Duration) (res ikeResult, ok bool) {
 	priv, spii, ni, plain := buildSAInitPacket(prime)
@@ -220,6 +257,7 @@ func probeIKEEndpoint(ip string, port int, prime *big.Int, ikeUser, remoteID str
 	}
 
 	start := time.Now()
+	sent := start
 	deadline := start.Add(timeout)
 	if _, err := conn.Write(toSend); err != nil {
 		return ikeResult{Phase1: statusSendErr, Phase2: "-"}, false
@@ -230,7 +268,7 @@ func probeIKEEndpoint(ip string, port int, prime *big.Int, ikeUser, remoteID str
 	// until the deadline. Silence at half time gets one retransmit (lossy links).
 	buf := make([]byte, 4096)
 	var resp []byte
-	decoy, resent := "", false
+	decoy, resent, cookied := "", false, false
 	for resp == nil {
 		wait := deadline
 		if !resent && decoy == "" {
@@ -242,6 +280,8 @@ func probeIKEEndpoint(ip string, port int, prime *big.Int, ikeUser, remoteID str
 			var ne net.Error
 			if !resent && decoy == "" && errors.As(err, &ne) && ne.Timeout() {
 				resent = true
+				// sent stays at the first copy: a late reply to it would otherwise
+				// look far faster than it was. The re-test pass gives exact pings.
 				_, _ = conn.Write(toSend)
 				continue
 			}
@@ -259,11 +299,25 @@ func probeIKEEndpoint(ip string, port int, prime *big.Int, ikeUser, remoteID str
 			decoy = statusFakeSPI
 		case r[18] != 34 || r[19]&0x20 == 0:
 			decoy = statusFakeType
+		case ikeCookie(r) != nil:
+			// A busy server asks for proof of our address first (RFC 7296 2.6).
+			// Repeat the request with its cookie and time the answer to that.
+			if cookied {
+				continue // second challenge, for the copy we retransmitted
+			}
+			cookied, resent = true, true
+			toSend = withIKECookie(plain, ikeCookie(r))
+			if port == 4500 {
+				toSend = append([]byte{0, 0, 0, 0}, toSend...)
+			}
+			sent = time.Now()
+			deadline = sent.Add(timeout)
+			_, _ = conn.Write(toSend)
 		default:
 			resp = append([]byte(nil), r...)
 		}
 	}
-	rtt := time.Since(start)
+	rtt := time.Since(sent)
 	if rtt < time.Millisecond {
 		rtt = time.Millisecond
 	}
@@ -484,8 +538,9 @@ func probeIKEEndpoint(ip string, port int, prime *big.Int, ikeUser, remoteID str
 }
 
 // probeIKE tries port 500 first. If there is no reply, it tries port 4500.
+// Probing both at once was measured: it doubled the load on each server and
+// turned real servers silent, so the ports stay sequential.
 func probeIKE(ip string, prime *big.Int, ikeUser, remoteID string, timeout time.Duration) ikeResult {
-	// Port 500 is preferred; switch to 4500 when NAT-T is required.
 	res, ok := probeIKEEndpoint(ip, 500, prime, ikeUser, remoteID, timeout)
 	if ok && res.Phase1 == statusOK {
 		return res
@@ -498,6 +553,39 @@ func probeIKE(ip string, prime *big.Int, ikeUser, remoteID string, timeout time.
 		return res
 	}
 	return res4500
+}
+
+// ikePing times one IKE_SA_INIT round trip, phase 1 only.
+func ikePing(ip string, port int, prime *big.Int, timeout time.Duration) (time.Duration, bool) {
+	_, spii, _, pkt := buildSAInitPacket(prime)
+	if port == 4500 {
+		pkt = append([]byte{0, 0, 0, 0}, pkt...)
+	}
+	conn, err := net.DialTimeout("udp", net.JoinHostPort(ip, itoa(port)), timeout)
+	if err != nil {
+		return 0, false
+	}
+	defer conn.Close()
+	start := time.Now()
+	_ = conn.SetDeadline(start.Add(timeout))
+	if _, err := conn.Write(pkt); err != nil {
+		return 0, false
+	}
+	buf := make([]byte, 4096)
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return 0, false
+		}
+		rtt := time.Since(start)
+		r := buf[:n]
+		if len(r) >= 32 && binary.BigEndian.Uint32(r[:4]) == 0 {
+			r = r[4:]
+		}
+		if len(r) >= 28 && bytes.Equal(r[:8], spii) && r[18] == 34 && r[19]&0x20 != 0 {
+			return rtt, true
+		}
+	}
 }
 
 func tcpRTT(ip string, port int, timeout time.Duration) (time.Duration, bool) {

@@ -227,7 +227,7 @@ func (u terminalUI) providerWizard() error {
 	if err != nil {
 		return err
 	}
-	extra, err := u.networkMode(false)
+	extra, err := u.networkMode()
 	if err != nil {
 		return err
 	}
@@ -247,7 +247,7 @@ func (u terminalUI) fileWizard() error {
 	if err != nil {
 		return err
 	}
-	extra, err := u.networkMode(true)
+	extra, err := u.networkMode()
 	if err != nil {
 		return err
 	}
@@ -258,21 +258,13 @@ func (u terminalUI) fileWizard() error {
 }
 
 // networkMode returns scan flags for the network the user is on. Heavy filtering
-// trades speed for fewer false "silent" results and, with DNS, forged answers.
-func (u terminalUI) networkMode(dns bool) ([]string, error) {
-	heavy := "Heavy filtering (longer timeouts)"
-	if dns {
-		heavy = "Heavy filtering (DNS over HTTPS, longer timeouts)"
-	}
-	n, err := u.menu("Network", []string{"Normal (fastest)", heavy})
+// trades speed for fewer false "silent" results.
+func (u terminalUI) networkMode() ([]string, error) {
+	n, err := u.menu("Network", []string{"Normal (fastest)", "Heavy filtering (longer timeouts)"})
 	if err != nil || n == 0 {
 		return nil, err
 	}
-	args := []string{"-ike-timeout", "2500ms", "-tcp-timeout", "3s"}
-	if dns {
-		args = append(args, "-dns", "https://1.1.1.1/dns-query")
-	}
-	return args, nil
+	return []string{"-ike-timeout", "2500ms", "-tcp-timeout", "3s"}, nil
 }
 
 func (u terminalUI) profileWizard() error {

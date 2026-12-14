@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -112,6 +113,7 @@ type nordHit struct {
 	RemoteID   string
 	IKEPort    int
 	IKEMS      int
+	IKEStable  string // "3/3": answered re-test pings, set for the fastest servers only
 	Fresh      string
 	Firewall   string
 }
@@ -202,8 +204,48 @@ func ScanNord(ctx context.Context, o NordOpts) (ProviderScan, error) {
 	})
 	if o.Scan.onIKE() {
 		hits = retryIKE(ctx, prime, hits, o)
+		refineIKE(ctx, prime, hits, o.IKETimeout)
 	}
 	return ProviderScan{hits: hits, source: source, fetched: fetched}, nil
+}
+
+const (
+	refineTop   = 20 // more than the summary shows, so re-timed servers fill the table
+	refinePings = 3
+)
+
+// refineIKE re-times the fastest verified servers. The first pass measures each
+// server once while hundreds of probes compete for CPU and bandwidth, which is
+// too noisy to rank by. Here each gets a few pings in a row and keeps the median;
+// a lost ping counts as a full timeout, so lossy servers sink.
+func refineIKE(ctx context.Context, prime *big.Int, hits []nordHit, timeout time.Duration) {
+	var idx []int
+	for i := range hits {
+		if hits[i].IKE == "real" && hits[i].IKEMS >= 0 && hits[i].IKEPort > 0 {
+			idx = append(idx, i)
+		}
+	}
+	sort.SliceStable(idx, func(a, b int) bool { return hits[idx[a]].IKEMS < hits[idx[b]].IKEMS })
+	idx = idx[:min(len(idx), refineTop)]
+	var done atomic.Int64
+	workers.Map(idx, workers.Policy{Limit: refineTop}, func(i int) int {
+		h := &hits[i]
+		ms, ok := make([]int, 0, refinePings), 0
+		for range refinePings {
+			if ctx.Err() != nil {
+				return 0
+			}
+			sample := int(timeout.Milliseconds())
+			if rtt, good := ikePing(h.Server.IP, h.IKEPort, prime, timeout); good {
+				sample, ok = max(1, int(rtt.Milliseconds())), ok+1
+			}
+			ms = append(ms, sample)
+		}
+		sort.Ints(ms)
+		h.IKEMS, h.IKEStable = ms[len(ms)/2], fmt.Sprintf("%d/%d", ok, refinePings)
+		progress("🎯 Re-test best", done.Add(1), int64(len(idx)), nil, fmt.Sprintf("%s %dms %s", h.Server.Hostname, h.IKEMS, h.IKEStable))
+		return 0
+	})
 }
 
 func retryIKE(ctx context.Context, prime *big.Int, hits []nordHit, o NordOpts) []nordHit {
@@ -509,7 +551,7 @@ var nordCols = []string{
 	"ovpn_tcp", "ovpn_tcp_detail", "ovpn_tcp_ms",
 	"ovpn_udp53", "ovpn_udp53_detail", "ovpn_udp53_ms",
 	"ovpn_tcp80", "ovpn_tcp80_detail", "ovpn_tcp80_ms",
-	"ike", "ike_port", "ike_phase1", "ike_phase2", "ike_auth", "ike_ms", "ike_remote_id",
+	"ike", "ike_port", "ike_phase1", "ike_phase2", "ike_auth", "ike_ms", "ike_stable", "ike_remote_id",
 	"rtt_ms",
 }
 
@@ -550,7 +592,7 @@ func flattenNord(hits []nordHit, includeProvider bool) ([]map[string]string, []s
 			"ovpn_tcp80": or(h.T80, "skip"), "ovpn_tcp80_detail": h.T80Detail, "ovpn_tcp80_ms": ms(h.T80MS),
 			"ike": or(h.IKE, "skip"), "ike_port": portStr(h.IKEPort),
 			"ike_phase1": h.IKEPhase1, "ike_phase2": h.IKEPhase2, "ike_auth": h.IKEAuth,
-			"ike_ms": ms(h.IKEMS), "ike_remote_id": h.RemoteID, "rtt_ms": rttCell(h),
+			"ike_ms": ms(h.IKEMS), "ike_stable": h.IKEStable, "ike_remote_id": h.RemoteID, "rtt_ms": rttCell(h),
 		}
 		if includeProvider {
 			row["provider"] = h.Provider
@@ -692,7 +734,7 @@ func summarizeNord(hits []nordHit) {
 		if h.Firewall != "clean" {
 			verdict = "🟡 " + h.Firewall
 		}
-		rows = append(rows, []string{strconv.Itoa(len(rows) + 1), name, loc, h.Server.IP, fmt.Sprintf("%d%%", h.Server.Load), ping,
+		rows = append(rows, []string{strconv.Itoa(len(rows) + 1), name, loc, h.Server.IP, fmt.Sprintf("%d%%", h.Server.Load), ping, cmp.Or(h.IKEStable, "–"),
 			statusEmoji(h.WG), statusEmoji(h.OUDP), statusEmoji(h.OTCP), statusEmoji(h.IKE), verdict})
 		if len(rows) == 15 {
 			break
@@ -703,7 +745,7 @@ func summarizeNord(hits []nordHit) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "\n🏆 %s\n", bold("Best servers"))
-	fmt.Fprint(os.Stderr, renderTable([]string{"#", "Server", "Location", "IP", "Load", "Ping", "WG", "OVPN UDP", "OVPN TCP", "IKEv2", "Verdict"}, rows))
+	fmt.Fprint(os.Stderr, renderTable([]string{"#", "Server", "Location", "IP", "Load", "Ping", "Stable", "WG", "OVPN UDP", "OVPN TCP", "IKEv2", "Verdict"}, rows))
 	fmt.Fprintln(os.Stderr, "   ✅ real  🟡 phase 1  ⏳ silent  🚫 fake  🔒 closed  👀 intercepted  ❔ unproven  ➖ not tested")
 }
 

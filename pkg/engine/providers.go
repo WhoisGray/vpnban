@@ -38,6 +38,11 @@ func sortNordHits(hits []nordHit) {
 		if aVerified != bVerified {
 			return aVerified
 		}
+		// Re-tested servers come first: their ping is a median of several tries,
+		// the others have one noisy sample that can look faster by luck.
+		if ac, bc := a.confirmed(), b.confirmed(); ac != bc {
+			return ac
+		}
 		if !aVerified {
 			ar, br := freshRank(a.Fresh, a.Firewall), freshRank(b.Fresh, b.Firewall)
 			if ar != br {
@@ -129,4 +134,9 @@ func RunAllProviders(nord NordOpts, gluetun GluetunOpts) error {
 		failures = append(failures, ctx.Err())
 	}
 	return errors.Join(failures...)
+}
+
+// confirmed is true when the re-test answered most pings.
+func (h nordHit) confirmed() bool {
+	return h.IKEStable != "" && h.IKEStable[0] >= '0'+refinePings/2+1
 }

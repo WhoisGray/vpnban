@@ -66,7 +66,7 @@ func runScanCLI(args []string) int {
 	file := flags.String("file", "", "servers.json, a text file of hosts (one per line), or vpnban-results.json")
 	phase := flags.String("phase", "", "1 discover, 2 probe, all both. Empty: phase 2 when no file, both when the file is a catalog")
 	conc := flags.Int("c", 0, "concurrent workers (0 adjusts automatically during the scan)")
-	dnsAddr := flags.String("dns", "1.1.1.1:53", "DNS server, or a DNS-over-HTTPS URL such as https://1.1.1.1/dns-query (resists DNS forgery)")
+	dnsAddr := flags.String("dns", "auto", "auto tries DNS-over-HTTPS servers, then plain DNS if they are blocked. Or a comma list tried in order, e.g. https://1.1.1.1/dns-query,8.8.8.8:53")
 	ikeTimeout := flags.Duration("ike-timeout", 1000*time.Millisecond, "IKEv2 timeout")
 	tcpTimeout := flags.Duration("tcp-timeout", 1200*time.Millisecond, "TCP connect timeout")
 	ikeUser := flags.String("ike-user", "this is health check", "user identity for IKE_AUTH")

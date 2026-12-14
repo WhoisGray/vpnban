@@ -45,3 +45,15 @@ func TestFileExportsRespectProbeOrder(t *testing.T) {
 		t.Fatalf("export order = %v, want %v", got, want)
 	}
 }
+
+func TestRetestedServersRankFirst(t *testing.T) {
+	hits := []nordHit{
+		{Server: nordServer{Hostname: "lucky"}, IKE: "real", IKEMS: 390},
+		{Server: nordServer{Hostname: "lossy"}, IKE: "real", IKEMS: 1000, IKEStable: "1/3"},
+		{Server: nordServer{Hostname: "steady"}, IKE: "real", IKEMS: 410, IKEStable: "3/3"},
+	}
+	sortNordHits(hits)
+	if got := hits[0].Server.Hostname + "," + hits[1].Server.Hostname + "," + hits[2].Server.Hostname; got != "steady,lucky,lossy" {
+		t.Fatal(got)
+	}
+}
