@@ -24,6 +24,7 @@ const state = {
   terminalPaused: false,
   streamCollapsed: true,
   mapRegion: 'all',
+  cardLimit: 240,
   useDarkTiles: false,
   countryFilter: '',
   maxLoad: 100,
@@ -162,6 +163,7 @@ async function initLeafletMap() {
   if (zoomEl) zoomEl.style.bottom = '52px';
 
   mapCtrl.map = map;
+  mapCtrl.countryPolys = [];
   mapCtrl.graticuleLayer = buildGraticuleLayer().addTo(map);
   mapCtrl.countriesLayer = L.layerGroup().addTo(map);
   mapCtrl.beamsLayer = L.layerGroup().addTo(map);
@@ -203,12 +205,10 @@ async function loadWorldCountries() {
       onEachFeature: (feature, poly) => {
         const name = feature.properties && feature.properties.name ? feature.properties.name : '';
         if (!name) return;
-        poly.on('mouseover', () => {
-          poly.setStyle({ fillColor: '#1a2030', color: '#38435e' });
-        });
-        poly.on('mouseout', () => {
-          poly.setStyle({ fillColor: '#131722', color: '#252c3f' });
-        });
+        poly.on('mouseover', () => poly.setStyle({ weight: 1.6, color: '#5ec2f2' }));
+        poly.on('mouseout', () => poly.setStyle({ weight: 0.8, color: '#252c3f' }));
+        poly.on('click', () => mapCtrl.map.flyToBounds(poly.getBounds(), { padding: [40, 40], maxZoom: 6, duration: 0.5 }));
+        mapCtrl.countryPolys.push({ name: name.toLowerCase(), poly });
       },
     });
     mapCtrl.countriesLayer.clearLayers();
@@ -256,6 +256,7 @@ function renderMapClusters() {
   const sourceList = state.filteredServers.length > 0 ? state.filteredServers : state.servers;
   const clusters = window.VPNBanGeo.clusterServers(sourceList, state.resultsByHost);
   mapCtrl.clusters = clusters;
+  paintCountries(clusters);
 
   for (const c of clusters) {
     const color = clusterColor(c.status);
@@ -274,12 +275,16 @@ function renderMapClusters() {
       }).addTo(mapCtrl.clustersLayer);
     }
 
-    const marker = L.circleMarker([c.lat, c.lng], {
-      radius,
-      color: '#07080d',
-      weight: 1.5,
-      fillColor: color,
-      fillOpacity: 0.92,
+    const n = c.servers.length;
+    const size = n > 1 ? Math.round(Math.max(18, radius * 2 + (n > 9 ? 8 : 0))) : 10;
+    const marker = L.marker([c.lat, c.lng], {
+      icon: L.divIcon({
+        className: 'cluster-pin',
+        html: `<span style="--c:${color};width:${size}px;height:${size}px">${n > 1 ? n : ''}</span>`,
+        iconSize: [size, size],
+      }),
+      keyboard: true,
+      title: `${c.city}, ${c.countryCode}: ${n} nodes`,
     });
 
     const pingText = c.bestPing !== null ? ` · ${c.bestPing} ms` : '';
@@ -292,8 +297,49 @@ function renderMapClusters() {
     );
 
     marker.on('click', () => openClusterInspector(c));
+    marker.on('keypress', (e) => { if (e.originalEvent.key === 'Enter') openClusterInspector(c); });
     marker.addTo(mapCtrl.clustersLayer);
     mapCtrl.markerByKey.set(c.key, marker);
+  }
+}
+
+const NE_ALIASES = { 'united states of america': 'US', 'dem. rep. congo': 'CD', 'congo': 'CG', 'dominican rep.': 'DO',
+  'bosnia and herz.': 'BA', 'macedonia': 'MK', 'czechia': 'CZ', "côte d'ivoire": 'CI', 'central african rep.': 'CF',
+  'eq. guinea': 'GQ', 's. sudan': 'SS', 'solomon is.': 'SB', 'falkland is.': 'FK', 'w. sahara': 'EH', 'eswatini': 'SZ',
+  'n. cyprus': 'CY', 'somaliland': 'SO', 'kosovo': 'XK', 'palestine': 'PS', 'timor-leste': 'TL', 'fr. s. antarctic lands': 'TF', 'myanmar': 'MM', 'turkey': 'TR' };
+let regionNames = null;
+function countryCodeForMapName(name) {
+  if (NE_ALIASES[name]) return NE_ALIASES[name];
+  if (!regionNames) {
+    regionNames = new Map();
+    const dn = new Intl.DisplayNames(['en'], { type: 'region' });
+    for (let i = 0; i < 676; i++) {
+      const code = String.fromCharCode(65 + Math.floor(i / 26), 65 + (i % 26));
+      try { const n = dn.of(code); if (n && n !== code) regionNames.set(n.toLowerCase().replace(' & ', ' and '), code); } catch (e) {}
+    }
+  }
+  return regionNames.get(name) || window.VPNBanGeo.COUNTRY_NAME_TO_CODE[name];
+}
+
+// Tint each country by how many servers it hosts and the best audit verdict there.
+function paintCountries(clusters) {
+  if (!mapCtrl.countryPolys || !window.VPNBanGeo) return;
+  const byCode = new Map();
+  for (const c of clusters) {
+    const g = byCode.get(c.countryCode) || { n: 0, status: 'untested' };
+    g.n += c.servers.length;
+    const rank = { real: 3, p1: 2, silent: 1, untested: 0 };
+    if (rank[c.status] > rank[g.status]) g.status = c.status;
+    byCode.set(c.countryCode, g);
+  }
+  const max = Math.max(1, ...[...byCode.values()].map(g => g.n));
+  for (const { name, poly } of mapCtrl.countryPolys) {
+    const g = byCode.get(countryCodeForMapName(name));
+    if (!g) { poly.setStyle({ fillColor: '#131722', fillOpacity: 1 }); continue; }
+    const base = g.status === 'untested' ? '#3b6ea5' : clusterColor(g.status);
+    poly.setStyle({ fillColor: base, fillOpacity: 0.12 + 0.33 * Math.sqrt(g.n / max) });
+    poly.unbindTooltip();
+    poly.bindTooltip(`${escapeHtml(name.replace(/\b\w/g, ch => ch.toUpperCase()))} · ${g.n} nodes`, { sticky: true, className: 'vpnban-tooltip' });
   }
 }
 
@@ -657,12 +703,14 @@ function renderServerCards() {
     return;
   }
 
-  const displayList = state.filteredServers.slice(0, 120);
+  const shown = Math.min(state.cardLimit, state.filteredServers.length);
+  const displayList = state.filteredServers.slice(0, shown);
   if (hint) {
-    hint.textContent = state.filteredServers.length > 120
-      ? `Showing top 120 of ${state.filteredServers.length.toLocaleString()} matching nodes`
-      : `${state.filteredServers.length.toLocaleString()} matching nodes`;
+    hint.textContent = `${state.filteredServers.length.toLocaleString()} matching · ${state.selectedServerIds.size.toLocaleString()} selected`;
   }
+  const more = shown < state.filteredServers.length
+    ? `<button type="button" class="btn load-more" onclick="state.cardLimit += 240; renderServerCards()">Show more (${(state.filteredServers.length - shown).toLocaleString()} hidden)</button>`
+    : '';
 
   grid.innerHTML = displayList.map(s => {
     const isSelected = state.selectedServerIds.has(s.id);
@@ -705,7 +753,7 @@ function renderServerCards() {
         </div>
       </article>
     `;
-  }).join('');
+  }).join('') + more;
 }
 
 function toggleServerSelect(id) {
@@ -717,7 +765,7 @@ function toggleServerSelect(id) {
 
 function selectAllServers(select) {
   if (select) {
-    state.filteredServers.slice(0, 120).forEach(s => state.selectedServerIds.add(s.id));
+    state.filteredServers.forEach(s => state.selectedServerIds.add(s.id));
   } else {
     state.selectedServerIds.clear();
   }
@@ -896,7 +944,7 @@ function openClusterInspector(cluster) {
 
   footer.innerHTML = `
     <button type="button" onclick="filterClusterInCatalog()" class="btn" style="flex: 1;">View in catalog</button>
-    <button type="button" onclick="probeInspectedCluster(5)" class="btn btn-accent" style="flex: 1;">Probe top 5</button>
+    <button type="button" onclick="probeInspectedCluster(0)" class="btn btn-accent" style="flex: 1;">Probe all ${c.servers.length}</button>
   `;
 
   if (!dialog.open) dialog.showModal();
@@ -925,11 +973,10 @@ async function probeInspectedNode() {
   await executeProbing([srv]);
 }
 
-async function probeInspectedCluster(limit = 5) {
+async function probeInspectedCluster(limit = 0) {
   if (!state.inspectedCluster) return;
-  const targets = [...state.inspectedCluster.servers]
-    .sort((a, b) => a.load - b.load)
-    .slice(0, limit);
+  const sorted = [...state.inspectedCluster.servers].sort((a, b) => a.load - b.load);
+  const targets = limit > 0 ? sorted.slice(0, limit) : sorted;
   closeInspector();
   toggleStreamDock(true);
   await executeProbing(targets);
@@ -944,7 +991,7 @@ async function triggerScanSelection() {
     return;
   }
 
-  const targets = state.filteredServers.slice(0, 15);
+  const targets = state.filteredServers.length ? state.filteredServers : state.servers;
   if (targets.length === 0) {
     showToast('No server nodes available to probe', 'info');
     return;

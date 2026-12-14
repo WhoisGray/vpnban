@@ -374,5 +374,6 @@ window.VPNBanGeo = (() => {
     resolveCoordinates,
     resolveCountryCode,
     clusterServers,
+    COUNTRY_NAME_TO_CODE,
   };
 })();
