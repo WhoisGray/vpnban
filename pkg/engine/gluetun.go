@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/whoisGray/vpnban/internal/workers"
@@ -294,14 +295,12 @@ func scanGluetun(ctx context.Context, o GluetunOpts) (ProviderScan, error) {
 		}
 		defer pool.Close()
 	}
-	var mu sync.Mutex
-	done := 0
+	var done atomic.Int64
+	var live tally
 	hits := workers.Map(targets, o.Conc, func(t gluetunTarget) nordHit {
 		h := probeGluetunTarget(ctx, pool, prime, t, scan, o)
-		mu.Lock()
-		done++
-		progress(name, int64(done), int64(len(targets)))
-		mu.Unlock()
+		live.add(hitKind(h))
+		progress("🌐 "+name, done.Add(1), int64(len(targets)), &live, hitLabel(h))
 		return h
 	})
 	return ProviderScan{hits: hits, source: "gluetun-servers/" + name + " (" + source + ")", fetched: fetched}, nil

@@ -2,29 +2,11 @@ package engine
 
 import (
 	"encoding/json"
-	"fmt"
 	"math"
 	"net"
 	"net/netip"
-	"os"
 	"strconv"
-	"sync"
 )
-
-var progressMu sync.Mutex
-
-func progress(label string, n, total int64) {
-	// Limit terminal writes to roughly one per percentage point on large lists.
-	if n != total && n%max(1, (total+99)/100) != 0 {
-		return
-	}
-	progressMu.Lock()
-	fmt.Fprintf(os.Stderr, "\r%s %d/%d", label, n, total)
-	if n == total {
-		fmt.Fprintln(os.Stderr)
-	}
-	progressMu.Unlock()
-}
 
 func literalIPv4(host string) (string, bool) {
 	ip, err := netip.ParseAddr(host)

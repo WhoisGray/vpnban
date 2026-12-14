@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -350,7 +352,19 @@ func Discover(domains []Entry, dnsAddr string, conc int, allowPoison bool) []Res
 		Dial:     resolverDial(dnsAddr),
 	}
 	var done atomic.Int64
+	var t tally
 	total := len(domains)
+	note := func(row Resolved) {
+		switch {
+		case len(row.IPs) > 0:
+			t.add(kindOK)
+		case len(row.Poisoned) > 0:
+			t.add(kindBad)
+		default:
+			t.add(kindQuiet)
+		}
+		progress("🔍 DNS", done.Add(1), int64(total), &t, row.Domain)
+	}
 	return workers.Map(domains, workers.Configure(conc, workers.FileLimit), func(item Entry) Resolved {
 		row := Resolved{Entry: item}
 		if ip, ok := literalIPv4(item.Domain); ok {
@@ -363,8 +377,7 @@ func Discover(domains []Entry, dnsAddr string, conc int, allowPoison bool) []Res
 			} else {
 				row.IPs = append(row.IPs, ip)
 			}
-			n := done.Add(1)
-			progress("🔍", n, int64(total))
+			note(row)
 			return row
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -390,8 +403,7 @@ func Discover(domains []Entry, dnsAddr string, conc int, allowPoison bool) []Res
 				}
 			}
 		}
-		n := done.Add(1)
-		progress("🔍", n, int64(total))
+		note(row)
 		return row
 	})
 }
@@ -451,6 +463,7 @@ func SortProbes(probes []Probe) {
 
 func Scan(items []Probe, conc int, ikeUser, remoteID string, ikeTimeout, tcpTimeout time.Duration) []Probe {
 	var done atomic.Int64
+	var t tally
 	total := len(items)
 	prime, _ := new(big.Int).SetString(modp2048, 16)
 	warmIKE(prime, 32)
@@ -517,8 +530,20 @@ func Scan(items []Probe, conc int, ikeUser, remoteID string, ikeTimeout, tcpTime
 			ms := int(ikeRes.RTT.Milliseconds())
 			item.IKEMS = &ms
 		}
-		n := done.Add(1)
-		progress("📡", n, int64(total))
+		kind := []int{kindOK, kindWarn}
+		switch rank := IKEPhaseRank(item.Phase1, item.Phase2); {
+		case rank < 2:
+			t.add(kind[rank])
+		case item.Phase1 == statusNoReply || item.Phase1 == "":
+			t.add(kindQuiet)
+		default:
+			t.add(kindBad)
+		}
+		last := item.IP
+		if item.IKEMS != nil {
+			last = fmt.Sprintf("%s %dms", item.IP, *item.IKEMS)
+		}
+		progress("📡 IKEv2", done.Add(1), int64(total), &t, last)
 		return item
 	})
 }
@@ -759,31 +784,48 @@ func columns(rows []map[string]string) []string {
 
 func Summarize(probes []Probe) {
 	p2Good, p1Only, dead := 0, 0, 0
-	var best *Probe
+	var rows [][]string
 	for i := range probes {
 		item := &probes[i]
-		switch IKEPhaseRank(item.Phase1, item.Phase2) {
+		rank := IKEPhaseRank(item.Phase1, item.Phase2)
+		switch rank {
 		case 0:
 			p2Good++
-			if best == nil {
-				best = item
-			}
 		case 1:
 			p1Only++
 		default:
 			dead++
+			continue
 		}
+		if len(rows) == 15 {
+			continue
+		}
+		ping, port := "–", "–"
+		if ms := probeRTT(*item); ms != nil {
+			ping = fmt.Sprintf("%d ms", *ms)
+		}
+		if item.IKEPort != nil {
+			port = strconv.Itoa(*item.IKEPort)
+		}
+		result := "✅ phase 1 + 2"
+		if rank == 1 {
+			result = "🟡 phase 1 only"
+		}
+		rows = append(rows, []string{strconv.Itoa(len(rows) + 1), cmp.Or(item.Name, item.Domain), item.IP, ping, port, result, plainStatus(item.AuthStatus)})
 	}
-	fmt.Fprintf(os.Stderr, "✅ phase 1 and 2 verified: %d | ⚠️ phase 1 only: %d | ❌ failed: %d\n", p2Good, p1Only, dead)
-	if best != nil {
-		ikePort := 0
-		if best.IKEPort != nil {
-			ikePort = *best.IKEPort
-		}
-		rtt := "RTT unavailable"
-		if ms := probeRTT(*best); ms != nil {
-			rtt = fmt.Sprintf("%dms", *ms)
-		}
-		fmt.Fprintf(os.Stderr, "🏆 best real server: %s  %s  %s  IKEv2:%d (%s)\n", best.IP, best.Name, rtt, ikePort, best.AuthStatus)
+	fmt.Fprintf(os.Stderr, "\n📊 %s  ✅ %d verified · 🟡 %d phase 1 only · ❌ %d failed\n", bold(fmt.Sprintf("%d addresses checked", len(probes))), p2Good, p1Only, dead)
+	if len(rows) == 0 {
+		fmt.Fprintln(os.Stderr, "😶 No IKEv2 server answered. On filtered networks try a longer -ike-timeout.")
+		return
 	}
+	fmt.Fprintf(os.Stderr, "\n🏆 %s\n", bold("Best servers"))
+	fmt.Fprint(os.Stderr, renderTable([]string{"#", "Name", "IP", "Ping", "Port", "IKEv2", "Detail"}, rows))
+}
+
+// plainStatus drops the leading emoji of a status string so table columns line up.
+func plainStatus(s string) string {
+	if f := strings.SplitN(s, " ", 2); len(f) == 2 && f[0] != "" && f[0][0] >= 0x80 {
+		return f[1]
+	}
+	return s
 }

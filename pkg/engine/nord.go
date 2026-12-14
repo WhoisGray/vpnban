@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/whoisGray/vpnban/internal/workers"
@@ -191,14 +192,12 @@ func ScanNord(ctx context.Context, o NordOpts) (ProviderScan, error) {
 		defer pool.Close()
 	}
 
-	done := 0
-	var mu sync.Mutex
+	var done atomic.Int64
+	var t tally
 	hits := workers.Map(filtered, o.Conc, func(s nordServer) nordHit {
 		h := probeServer(ctx, pool, prime, s, o)
-		mu.Lock()
-		done++
-		progress("nord", int64(done), int64(len(filtered)))
-		mu.Unlock()
+		t.add(hitKind(h))
+		progress("🌐 NordVPN", done.Add(1), int64(len(filtered)), &t, hitLabel(h))
 		return h
 	})
 	if o.Scan.onIKE() {
@@ -651,42 +650,61 @@ func writeNord(jsonPath, csvPath, xlsxPath, source string, fetched time.Time, ro
 }
 
 func summarizeNord(hits []nordHit) {
-	var yes, p1, unproven, inject, blocked, other int
+	count := map[string]int{}
 	for _, h := range hits {
+		count[h.Fresh+"/"+h.Firewall]++
+	}
+	var yes, p1, unproven, inject, blocked, other int
+	for k, n := range count {
 		switch {
-		case h.Fresh == "yes" && h.Firewall == "clean":
-			yes++
-		case h.Fresh == "yes":
-			p1++
-		case h.Fresh == "unproven":
-			unproven++
-		case h.Firewall == "inject":
-			inject++
-		case h.Firewall == "blocked":
-			blocked++
+		case k == "yes/clean":
+			yes += n
+		case strings.HasPrefix(k, "yes/"):
+			p1 += n
+		case strings.HasPrefix(k, "unproven/"):
+			unproven += n
+		case k == "no/inject":
+			inject += n
+		case k == "no/blocked":
+			blocked += n
 		default:
-			other++
+			other += n
 		}
 	}
-	fmt.Fprintf(os.Stderr, "fresh %d verified, %d phase1-only, %d unproven, %d inject, %d blocked, %d other\n",
-		yes, p1, unproven, inject, blocked, other)
-	n := 0
+	fmt.Fprintf(os.Stderr, "\n📊 %s  ✅ %d verified · 🟡 %d phase-1 only · ❔ %d unproven · 🚫 %d injected · 🔒 %d blocked · 👀 %d other\n",
+		bold(fmt.Sprintf("%d servers checked", len(hits))), yes, p1, unproven, inject, blocked, other)
+
+	var rows [][]string
 	for _, h := range hits {
 		if h.Fresh != "yes" {
 			continue
 		}
-		label := h.Server.Hostname
+		name := h.Server.Hostname
 		if h.Provider != "" {
-			label = h.Provider + " / " + label
+			name = h.Provider + " / " + name
 		}
-		fmt.Fprintf(os.Stderr, "  %s  %s  load %d  %s  wg %s  ovpn %s/%s  ike %s %s\n",
-			label, h.Server.IP, h.Server.Load, h.Firewall,
-			h.WG, h.OUDP, h.OTCP, h.IKE, h.IKEAuth)
-		n++
-		if n == 8 {
+		loc := strings.TrimSpace(strings.ToUpper(h.Server.Code) + " " + h.Server.City)
+		ping := "–"
+		if ms := h.rtt(); ms < 1<<30 {
+			ping = fmt.Sprintf("%d ms", ms)
+		}
+		verdict := "✅ clean"
+		if h.Firewall != "clean" {
+			verdict = "🟡 " + h.Firewall
+		}
+		rows = append(rows, []string{strconv.Itoa(len(rows) + 1), name, loc, h.Server.IP, fmt.Sprintf("%d%%", h.Server.Load), ping,
+			statusEmoji(h.WG), statusEmoji(h.OUDP), statusEmoji(h.OTCP), statusEmoji(h.IKE), verdict})
+		if len(rows) == 15 {
 			break
 		}
 	}
+	if len(rows) == 0 {
+		fmt.Fprintln(os.Stderr, "😶 No verified server yet. Try -proto full, or longer -ike-timeout on heavily filtered networks.")
+		return
+	}
+	fmt.Fprintf(os.Stderr, "\n🏆 %s\n", bold("Best servers"))
+	fmt.Fprint(os.Stderr, renderTable([]string{"#", "Server", "Location", "IP", "Load", "Ping", "WG", "OVPN UDP", "OVPN TCP", "IKEv2", "Verdict"}, rows))
+	fmt.Fprintln(os.Stderr, "   ✅ real  🟡 phase 1  ⏳ silent  🚫 fake  🔒 closed  👀 intercepted  ❔ unproven  ➖ not tested")
 }
 
 func loadNord(ctx context.Context, refresh bool, ttl time.Duration) ([]nordServer, string, time.Time, error) {
