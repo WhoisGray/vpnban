@@ -361,7 +361,7 @@ function clusterStatusLabel(c) {
 function drawProbeBeam(server) {
   if (!mapCtrl.map || !mapCtrl.beamsLayer || !window.VPNBanGeo) return;
   const coords = window.VPNBanGeo.resolveCoordinates(server);
-  if (!coords) return;
+  if (!coords || mapCtrl.beamsLayer.getLayers().length > 40) return;
 
   // Draw transient pulse ring at probed location
   const pulse = L.circleMarker(coords, {
@@ -446,7 +446,6 @@ function onProbeEvent(ev) {
 
     upsertResult(res);
     drawProbeBeam(res.server);
-    renderMapClusters();
 
     const rttLabel = res.ping_ms > 0 ? `${res.ping_ms} ms` : 'timeout';
     logTerminal(`[${res.verdict}] ${res.server.hostname} (${res.server.ip || 'no-ip'}) · ${rttLabel} · IKE:${res.ike} WG:${res.wg} OVPN:${res.ovpn}`);
@@ -457,7 +456,7 @@ function onProbeEvent(ev) {
     const msg = sanitizeLogMessage(ev.message) || `Audit complete (${state.probeCompleted} nodes)`;
     showToast(msg, 'success');
     logTerminal(msg);
-    renderMapClusters();
+    flushRender();
   }
 }
 
@@ -1030,7 +1029,7 @@ async function executeProbing(targets) {
   try {
     if (isWails()) {
       const results = await window.go.main.App.ProbeServers(targets, state.activeProtocols);
-      if (Array.isArray(results)) results.forEach(upsertResult);
+      if (Array.isArray(results)) results.forEach(r => r && r.server && r.server.hostname && upsertResult(r));
     } else {
       const resp = await fetch('/api/probe', {
         method: 'POST',
@@ -1038,7 +1037,7 @@ async function executeProbing(targets) {
         body: JSON.stringify({ servers: targets, protocols: state.activeProtocols }),
       });
       const data = await resp.json();
-      if (data && Array.isArray(data.results)) data.results.forEach(upsertResult);
+      if (data && Array.isArray(data.results)) data.results.forEach(r => r && r.server && r.server.hostname && upsertResult(r));
     }
   } catch (err) {
     console.error('Probe failed:', err);
@@ -1048,7 +1047,7 @@ async function executeProbing(targets) {
     state.isProbing = false;
     updateEngineState(false);
     updateProbeProgress(true);
-    renderMapClusters();
+    flushRender();
   }
 }
 
@@ -1116,16 +1115,29 @@ function toggleProtocol(proto) {
 // =========================================================================
 function upsertResult(res) {
   if (!res || !res.server) return;
-  const idx = state.results.findIndex(r => r.id === res.id || r.server.hostname === res.server.hostname);
+  const prev = state.resultsByHost.get(res.server.hostname) || state.resultsByHost.get(res.server.id);
+  const idx = prev ? state.results.indexOf(prev) : -1;
   if (idx >= 0) state.results[idx] = res;
   else state.results.unshift(res);
 
   if (res.server.hostname) state.resultsByHost.set(res.server.hostname, res);
   if (res.server.id) state.resultsByHost.set(res.server.id, res);
 
+  scheduleRender();
+}
+
+// Big scans emit thousands of results; redrawing map/table per result froze the
+// WebView (O(n²) DOM work). Coalesce redraws to at most one every 500 ms.
+let renderTimer = null;
+function scheduleRender() {
+  if (!renderTimer) renderTimer = setTimeout(flushRender, 500);
+}
+function flushRender() {
+  clearTimeout(renderTimer);
+  renderTimer = null;
   updateMetrics();
   renderResultsTable();
-
+  renderMapClusters();
   const countBadge = document.getElementById('results-count-badge');
   if (countBadge) {
     countBadge.textContent = String(state.results.length);
@@ -1228,6 +1240,14 @@ function renderResultsTable() {
     return;
   }
 
+  const rank = r => (r.verdict === 'REAL' || r.verdict === 'FRESH') ? 1 : (r.verdict === 'P1' ? 2 : 3);
+  const total = list.length;
+  // shortcut: only the best 1000 rows are in the DOM; export has the full list.
+  list = [...list].sort((a, b) => rank(a) - rank(b) || (a.ping_ms || 1e9) - (b.ping_ms || 1e9)).slice(0, 1000);
+  const moreRow = total > list.length
+    ? `<tr><td colspan="6" class="empty-state">Showing best ${list.length.toLocaleString()} of ${total.toLocaleString()} · export for the full list</td></tr>`
+    : '';
+
   tbody.innerHTML = list.map(r => {
     const code = window.VPNBanGeo ? window.VPNBanGeo.resolveCountryCode(r.server) : (r.server.country_code || '');
     const ikeVal = r.ike === 'real' ? (r.ike_ms || 1) : (r.ike === 'p1' ? 5000 + (r.ike_ms || 0) : 99999);
@@ -1263,7 +1283,7 @@ function renderResultsTable() {
         <td data-value="${verdictRank}" style="text-align: end;">${renderVerdictPill(r.verdict)}</td>
       </tr>
     `;
-  }).join('');
+  }).join('') + moreRow;
 }
 
 function setupSortableTable() {

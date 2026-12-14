@@ -313,7 +313,14 @@ func (e *Engine) ProbeServers(parentCtx context.Context, servers []UnifiedServer
 		Message:  fmt.Sprintf("✅ Probing cycle completed: %d nodes audited.", completed),
 	})
 
-	return results[:completed], nil
+	// Results are stored by server index, so a stopped run leaves gaps anywhere.
+	done := results[:0]
+	for _, r := range results {
+		if r.Verdict != "" {
+			done = append(done, r)
+		}
+	}
+	return done, nil
 }
 
 func probeUnified(ctx context.Context, pool *udpPool, prime *big.Int, scan scanProtos, idx int, srv UnifiedServer) (UnifiedResult, string) {
