@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/whoisGray/vpnban/pkg/engine"
 )
 
 func TestNordMobileconfigSelection(t *testing.T) {
@@ -35,7 +37,7 @@ func TestNordMobileconfigFromJSON(t *testing.T) {
 	}
 	t.Setenv("VPNBAN_NORD_USERNAME", "user&name")
 	t.Setenv("VPNBAN_NORD_PASSWORD", "pass<word")
-	opts := nordOpts{inputPath: input, mobileconfigPath: output, maxServers: 26, prefixConfig: "$I"}
+	opts := engine.NordOpts{InputPath: input, MobileconfigPath: output, MaxServers: 26, PrefixConfig: "$I"}
 	if err := runNord(opts); err != nil {
 		t.Fatal(err)
 	}
@@ -52,8 +54,8 @@ func TestNordMobileconfigFromJSON(t *testing.T) {
 			t.Errorf("missing %q", want)
 		}
 	}
-	opts.username, opts.password = "flag-user", "flag-pass"
-	opts.saw = map[string]bool{"nord-username": true, "nord-password": true}
+	opts.Username, opts.Password = "flag-user", "flag-pass"
+	opts.Saw = map[string]bool{"nord-username": true, "nord-password": true}
 	if err := runNord(opts); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +70,7 @@ func TestNordMobileconfigFromJSON(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("permissions: %v %v", info, err)
 	}
-	opts.mobileconfigPath = input
+	opts.MobileconfigPath = input
 	if err := runNord(opts); err == nil {
 		t.Fatal("input must not be overwritten")
 	}
@@ -77,7 +79,7 @@ func TestNordMobileconfigFromJSON(t *testing.T) {
 func TestNordMobileconfigMissingCredentialsAndServers(t *testing.T) {
 	t.Setenv("VPNBAN_NORD_USERNAME", "")
 	t.Setenv("VPNBAN_NORD_PASSWORD", "")
-	if err := runNord(nordOpts{inputPath: "anything"}); err == nil {
+	if err := runNord(engine.NordOpts{InputPath: "anything"}); err == nil {
 		t.Fatal("expected credentials error")
 	}
 	if err := writeNordMobileconfig(filepath.Join(t.TempDir(), "out"), nil, "a", "b", "", 26); err == nil {

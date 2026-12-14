@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -219,32 +220,52 @@ func probeIKEEndpoint(ip string, port int, prime *big.Int, ikeUser, remoteID str
 	}
 
 	start := time.Now()
-	_ = conn.SetDeadline(start.Add(timeout))
+	deadline := start.Add(timeout)
 	if _, err := conn.Write(toSend); err != nil {
 		return ikeResult{Phase1: statusSendErr, Phase2: "-"}, false
 	}
 
+	// An in-path firewall can inject a forged reply that races the real one.
+	// A reply with the wrong SPI or type is noted as a decoy and we keep reading
+	// until the deadline. Silence at half time gets one retransmit (lossy links).
 	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
-	if err != nil {
-		return ikeResult{Phase1: statusNoReply, Phase2: "-"}, false
+	var resp []byte
+	decoy, resent := "", false
+	for resp == nil {
+		wait := deadline
+		if !resent && decoy == "" {
+			wait = start.Add(timeout / 2)
+		}
+		_ = conn.SetReadDeadline(wait)
+		n, err := conn.Read(buf)
+		if err != nil {
+			var ne net.Error
+			if !resent && decoy == "" && errors.As(err, &ne) && ne.Timeout() {
+				resent = true
+				_, _ = conn.Write(toSend)
+				continue
+			}
+			if decoy != "" {
+				return ikeResult{Phase1: decoy, Phase2: "-", Port: port}, false
+			}
+			return ikeResult{Phase1: statusNoReply, Phase2: "-"}, false
+		}
+		r := buf[:n]
+		if len(r) >= 32 && binary.BigEndian.Uint32(r[:4]) == 0 {
+			r = r[4:]
+		}
+		switch {
+		case len(r) < 28 || !bytes.Equal(r[:8], spii):
+			decoy = statusFakeSPI
+		case r[18] != 34 || r[19]&0x20 == 0:
+			decoy = statusFakeType
+		default:
+			resp = append([]byte(nil), r...)
+		}
 	}
 	rtt := time.Since(start)
 	if rtt < time.Millisecond {
 		rtt = time.Millisecond
-	}
-
-	resp := buf[:n]
-	if len(resp) >= 32 && binary.BigEndian.Uint32(resp[:4]) == 0 {
-		resp = resp[4:]
-	}
-
-	// Validate the phase 1 response.
-	if len(resp) < 28 || !bytes.Equal(resp[:8], spii) {
-		return ikeResult{Phase1: statusFakeSPI, Phase2: "-", Port: port}, false
-	}
-	if resp[18] != 34 || resp[19]&0x20 == 0 {
-		return ikeResult{Phase1: statusFakeType, Phase2: "-", Port: port}, false
 	}
 
 	spir := make([]byte, 8)
@@ -368,16 +389,22 @@ func probeIKEEndpoint(ip string, port int, prime *big.Int, ikeUser, remoteID str
 		return res, true
 	}
 
-	n, err = conn.Read(buf)
-	if err != nil {
-		res.Phase2 = statusFakeTimeout
-		res.AuthStatus = authTimeout
-		return res, true
-	}
-
-	respAuth := buf[:n]
-	if len(respAuth) >= 32 && binary.BigEndian.Uint32(respAuth[:4]) == 0 {
-		respAuth = respAuth[4:]
+	var respAuth []byte
+	for respAuth == nil {
+		n, err := conn.Read(buf)
+		if err != nil {
+			res.Phase2 = statusFakeTimeout
+			res.AuthStatus = authTimeout
+			return res, true
+		}
+		r := buf[:n]
+		if len(r) >= 32 && binary.BigEndian.Uint32(r[:4]) == 0 {
+			r = r[4:]
+		}
+		if len(r) >= 28 && r[18] == 34 {
+			continue // late copy of the IKE_SA_INIT reply after our retransmit
+		}
+		respAuth = r
 	}
 
 	if len(respAuth) < 28 || respAuth[18] != 35 || respAuth[19]&0x20 == 0 {

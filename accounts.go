@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/whoisGray/vpnban/pkg/engine"
 )
 
 type vpnAccount struct {
@@ -28,7 +30,7 @@ func canonicalAccountProvider(name string) (string, error) {
 	case "nord", "nordvpn":
 		return "nordvpn", nil
 	default:
-		return canonicalProvider(name)
+		return engine.CanonicalProvider(name)
 	}
 }
 

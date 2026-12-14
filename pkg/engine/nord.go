@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -19,40 +18,48 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/whoisGray/vpnban/internal/workers"
 )
+
+// Version is the vpnban release, set by the CLI from its -X main.version build flag.
+var Version = "dev"
 
 const (
 	nordAPI      = "https://api.nordvpn.com/v1/servers"
+	nordMirror   = "https://raw.githubusercontent.com/WhoisGray/vpnban/main/data/nord-servers.json"
 	nordPage     = 1000
 	nordWorkers  = 8
 	cacheVersion = 1
 )
 
-type nordOpts struct {
-	refresh    bool
-	ttl        time.Duration
-	limit      int
-	conc       int
-	country    string
-	maxLoad    int
-	offline    bool
-	proto      string
-	scan       scanProtos
-	ikeTimeout time.Duration
-	tcpTimeout time.Duration
-	ikeUser    string
-	ikeID      string
-	jsonPath   string
-	csvPath    string
-	xlsxPath   string
-	saw        map[string]bool
+type NordOpts struct {
+	Refresh                                                       bool
+	TTL                                                           time.Duration
+	Limit                                                         int
+	Conc                                                          workers.Policy
+	Country                                                       string
+	MaxLoad                                                       int
+	Offline                                                       bool
+	Proto                                                         string
+	Scan                                                          scanProtos
+	IKETimeout                                                    time.Duration
+	TCPTimeout                                                    time.Duration
+	IKEUser                                                       string
+	IKEID                                                         string
+	JSONPath                                                      string
+	CSVPath                                                       string
+	XLSXPath                                                      string
+	InputPath, Username, Password, MobileconfigPath, PrefixConfig string
+	MaxServers                                                    int
+	Saw                                                           map[string]bool
 }
 
-func (o *nordOpts) seen(name string) {
-	if o.saw == nil {
-		o.saw = map[string]bool{}
+func (o *NordOpts) Seen(name string) {
+	if o.Saw == nil {
+		o.Saw = map[string]bool{}
 	}
-	o.saw[name] = true
+	o.Saw[name] = true
 }
 
 type nordServer struct {
@@ -76,6 +83,7 @@ type nordServer struct {
 }
 
 type nordHit struct {
+	Provider   string
 	Server     nordServer
 	HasWG      bool
 	HasOUDP    bool
@@ -100,70 +108,52 @@ type nordHit struct {
 	IKEPhase1  string
 	IKEPhase2  string
 	IKEAuth    string
+	RemoteID   string
 	IKEPort    int
 	IKEMS      int
 	Fresh      string
 	Firewall   string
 }
 
-func runNord(o nordOpts) error {
-	// 128 in-flight handshakes drew no replies at all. 32 verified every server in a sample.
-	if !o.saw["c"] {
-		o.conc = 32
+func ScanNord(ctx context.Context, o NordOpts) (ProviderScan, error) {
+	if !o.Saw["ike-timeout"] {
+		o.IKETimeout = time.Second
 	}
-	if o.conc < 1 {
-		o.conc = 1
+	if !o.Saw["tcp-timeout"] {
+		o.TCPTimeout = time.Second
 	}
-	if !o.saw["ike-timeout"] {
-		o.ikeTimeout = 1000 * time.Millisecond
+	if !o.Saw["ike-user"] {
+		o.IKEUser = "health@nordvpn.com"
 	}
-	if !o.saw["tcp-timeout"] {
-		o.tcpTimeout = 1000 * time.Millisecond
+	if !o.Saw["ike-id"] {
+		o.IKEID = "nordvpn.com"
 	}
-	if !o.saw["ike-user"] {
-		o.ikeUser = "health@nordvpn.com"
+	if o.MaxLoad < 0 || o.MaxLoad > 100 {
+		return ProviderScan{}, errNordLoad
 	}
-	if !o.saw["ike-id"] {
-		o.ikeID = "nordvpn.com"
+	if strings.TrimSpace(o.Proto) == "" {
+		o.Proto = "ikev2"
 	}
-	if !o.saw["json"] {
-		o.jsonPath = "nord-results.json"
-	}
-	if !o.saw["csv"] {
-		o.csvPath = "nord-results.csv"
-	}
-	if !o.saw["xlsx"] {
-		o.xlsxPath = "nord-results.xlsx"
-	}
-	if o.maxLoad < 0 || o.maxLoad > 100 {
-		return errors.New("-load must be between 0 and 100")
-	}
-	if strings.TrimSpace(o.proto) == "" {
-		o.proto = "ikev2"
-	}
-	scan, err := parseScanProtos(o.proto)
+	scan, err := parseScanProtos(o.Proto)
 	if err != nil {
-		return err
+		return ProviderScan{}, err
 	}
-	o.scan = scan
+	o.Scan = scan
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-
-	list, source, fetched, err := loadNord(ctx, o.refresh, o.ttl)
+	list, source, fetched, err := loadNord(ctx, o.Refresh, o.TTL)
 	if err != nil {
-		return err
+		return ProviderScan{}, err
 	}
-	countries := splitComma(o.country)
+	countries := splitComma(o.Country)
 	filtered := list[:0:0]
 	for _, s := range list {
-		if !o.offline && !s.Fallback && !strings.EqualFold(s.Status, "online") {
+		if !o.Offline && !s.Fallback && !strings.EqualFold(s.Status, "online") {
 			continue
 		}
-		if s.Load > o.maxLoad || !countryOK(s, countries) {
+		if s.Load > o.MaxLoad || !countryOK(s, countries) {
 			continue
 		}
-		if !o.scan.match(s) {
+		if !o.Scan.match(s) {
 			continue
 		}
 		if net.ParseIP(s.IP) == nil || poisoned(net.ParseIP(s.IP)) {
@@ -177,33 +167,33 @@ func runNord(o nordOpts) error {
 		}
 		return filtered[i].Hostname < filtered[j].Hostname
 	})
-	if o.limit > 0 && len(filtered) > o.limit {
-		filtered = filtered[:o.limit]
+	if o.Limit > 0 && len(filtered) > o.Limit {
+		filtered = filtered[:o.Limit]
 	}
-	fmt.Fprintf(os.Stderr, "nord: %d servers from %s (%s), probing %d (%s), workers %d\n",
-		len(list), source, fetched.Format(time.RFC3339), len(filtered), o.scan.label(), o.conc)
-	fmt.Fprintln(os.Stderr, o.scan.portLine())
+	fmt.Fprintf(os.Stderr, "nord: %d servers from %s (%s), probing %d (%s), workers %s\n",
+		len(list), source, fetched.Format(time.RFC3339), len(filtered), o.Scan.label(), o.Conc)
+	fmt.Fprintln(os.Stderr, o.Scan.portLine())
 
 	prime, _ := new(big.Int).SetString(modp2048, 16)
-	if o.scan.onIKE() {
+	if o.Scan.onIKE() {
 		warmIKE(prime, 32)
 	}
 	var pool *udpPool
-	if o.scan.needsUDP() {
-		poolN := o.conc / 8
+	if o.Scan.needsUDP() {
+		poolN := min(o.Conc.Limit, len(filtered)) / 8
 		if poolN < 4 {
 			poolN = 4
 		}
 		pool, err = newUDPPool(poolN)
 		if err != nil {
-			return err
+			return ProviderScan{}, err
 		}
 		defer pool.Close()
 	}
 
 	done := 0
 	var mu sync.Mutex
-	hits := parallel(filtered, o.conc, func(s nordServer) nordHit {
+	hits := workers.Map(filtered, o.Conc, func(s nordServer) nordHit {
 		h := probeServer(ctx, pool, prime, s, o)
 		mu.Lock()
 		done++
@@ -211,31 +201,13 @@ func runNord(o nordOpts) error {
 		mu.Unlock()
 		return h
 	})
-	if o.scan.onIKE() {
+	if o.Scan.onIKE() {
 		hits = retryIKE(ctx, prime, hits, o)
 	}
-	sort.SliceStable(hits, func(i, j int) bool {
-		ri, rj := freshRank(hits[i].Fresh, hits[i].Firewall), freshRank(hits[j].Fresh, hits[j].Firewall)
-		if ri != rj {
-			return ri < rj
-		}
-		if hits[i].Server.Load != hits[j].Server.Load {
-			return hits[i].Server.Load < hits[j].Server.Load
-		}
-		if a, b := hits[i].rtt(), hits[j].rtt(); a != b {
-			return a < b
-		}
-		return hits[i].Server.Hostname < hits[j].Server.Hostname
-	})
-	rows, cols := flattenNord(hits)
-	if err := writeNord(o.jsonPath, o.csvPath, o.xlsxPath, source, fetched, rows, cols); err != nil {
-		return err
-	}
-	summarizeNord(hits)
-	return nil
+	return ProviderScan{hits: hits, source: source, fetched: fetched}, nil
 }
 
-func retryIKE(ctx context.Context, prime *big.Int, hits []nordHit, o nordOpts) []nordHit {
+func retryIKE(ctx context.Context, prime *big.Int, hits []nordHit, o NordOpts) []nordHit {
 	var idx []int
 	for i := range hits {
 		if hits[i].HasIKE && (hits[i].IKE == "silent" || hits[i].IKE == "unproven") {
@@ -246,18 +218,13 @@ func retryIKE(ctx context.Context, prime *big.Int, hits []nordHit, o nordOpts) [
 		return hits
 	}
 	fmt.Fprintf(os.Stderr, "retry IKEv2 on %d silent servers\n", len(idx))
-	conc := o.conc / 2
-	if conc < 8 {
-		conc = 8
-	}
-	if conc > 16 {
-		conc = 16
-	}
-	parallel(idx, conc, func(i int) int {
+	conc := o.Conc
+	conc.Limit = min(conc.Limit, max(8, min(16, conc.Limit/2)))
+	workers.Map(idx, conc, func(i int) int {
 		if ctx.Err() != nil {
 			return 0
 		}
-		res := probeIKE(hits[i].Server.IP, prime, o.ikeUser, o.ikeID, o.ikeTimeout)
+		res := probeIKE(hits[i].Server.IP, prime, o.IKEUser, o.IKEID, o.IKETimeout)
 		st := normIKE(res)
 		if st == "silent" || st == "unproven" || st == "" {
 			return 0
@@ -276,10 +243,11 @@ func retryIKE(ctx context.Context, prime *big.Int, hits []nordHit, o nordOpts) [
 	return hits
 }
 
-func probeServer(ctx context.Context, pool *udpPool, prime *big.Int, s nordServer, o nordOpts) nordHit {
+func probeServer(ctx context.Context, pool *udpPool, prime *big.Int, s nordServer, o NordOpts) nordHit {
 	h := nordHit{
-		Server: s,
-		WG:     "skip", OUDP: "skip", OTCP: "skip", IKE: "skip",
+		Server:   s,
+		RemoteID: s.Hostname,
+		WG:       "skip", OUDP: "skip", OTCP: "skip", IKE: "skip",
 		U53: "skip", T80: "skip",
 		WGMS: -1, OUDPMS: -1, OTCPMS: -1, U53MS: -1, T80MS: -1, IKEMS: -1,
 	}
@@ -298,43 +266,43 @@ func probeServer(ctx context.Context, pool *udpPool, prime *big.Int, s nordServe
 		ikePort, ikeMS                                         = 0, -1
 		wg                                                     sync.WaitGroup
 	)
-	if h.HasWG && o.scan.onWG() {
+	if h.HasWG && o.Scan.onWG() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			wgSt, wgDetail, wgMS = probeWG(ctx, pool, s.IP, s.WGPub, o.ikeTimeout)
+			wgSt, wgDetail, wgMS = probeWG(ctx, pool, s.IP, s.WGPub, o.IKETimeout)
 		}()
 	}
-	if h.HasOUDP && o.scan.onOUDP() {
+	if h.HasOUDP && o.Scan.onOUDP() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ou, ouD, ouMS = probeOVPNUDP(ctx, pool, s.IP, portOUDP, o.ikeTimeout)
+			ou, ouD, ouMS = probeOVPNUDP(ctx, pool, s.IP, portOUDP, o.IKETimeout)
 		}()
 	}
-	if h.HasOTCP && o.scan.onOTCP() {
+	if h.HasOTCP && o.Scan.onOTCP() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ot, otD, otMS = probeOVPNTCP(ctx, s.IP, portOTCP, o.tcpTimeout)
+			ot, otD, otMS = probeOVPNTCP(ctx, s.IP, portOTCP, o.TCPTimeout)
 		}()
 	}
-	if o.scan.full {
+	if o.Scan.full {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			u53, u53d, u53MS = probeOVPNUDP(ctx, pool, s.IP, portDNS, o.ikeTimeout)
+			u53, u53d, u53MS = probeOVPNUDP(ctx, pool, s.IP, portDNS, o.IKETimeout)
 		}()
 		go func() {
 			defer wg.Done()
-			t80, t80d, t80MS = probeOVPNTCP(ctx, s.IP, portHTTP, o.tcpTimeout)
+			t80, t80d, t80MS = probeOVPNTCP(ctx, s.IP, portHTTP, o.TCPTimeout)
 		}()
 	}
-	if h.HasIKE && o.scan.onIKE() {
+	if h.HasIKE && o.Scan.onIKE() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res := probeIKE(s.IP, prime, o.ikeUser, o.ikeID, o.ikeTimeout)
+			res := probeIKE(s.IP, prime, o.IKEUser, o.IKEID, o.IKETimeout)
 			ikeSt = normIKE(res)
 			p1, p2, auth = res.Phase1, res.Phase2, res.AuthStatus
 			ikePort = res.Port
@@ -388,8 +356,10 @@ func probeWG(ctx context.Context, pool *udpPool, ip, pubB64 string, timeout time
 func probeOVPNUDP(ctx context.Context, pool *udpPool, ip string, port int, timeout time.Duration) (string, string, int) {
 	pkt, sid := ovpnHardReset()
 	start := time.Now()
+	// Stop on the first real reply only: an injected decoy often arrives before it.
 	got, err := pool.collect(ctx, ip, port, [][]byte{pkt}, timeout, func(pkts [][]byte) bool {
-		return len(pkts) > 0
+		st, _ := judgeOVPN(pkts[len(pkts)-1], sid, false, port)
+		return st == "real"
 	})
 	if len(got) == 0 {
 		if err != nil {
@@ -397,8 +367,22 @@ func probeOVPNUDP(ctx context.Context, pool *udpPool, ip string, port int, timeo
 		}
 		return "silent", "no reply", -1
 	}
-	st, detail := judgeOVPN(got[0], sid, false, port)
+	st, detail := judgeOVPNReplies(got, sid, port)
 	return st, detail, int(time.Since(start).Milliseconds())
+}
+
+// judgeOVPNReplies prefers a real reply over decoys that raced it.
+func judgeOVPNReplies(got [][]byte, sid []byte, port int) (string, string) {
+	st, detail := judgeOVPN(got[0], sid, false, port)
+	if st == "real" {
+		return st, detail
+	}
+	for _, r := range got[1:] {
+		if s, d := judgeOVPN(r, sid, false, port); s == "real" {
+			return s, d + " (after injected decoy)"
+		}
+	}
+	return st, detail
 }
 
 func binaryPut32(b []byte, v uint32) {
@@ -409,10 +393,10 @@ func binaryPut32(b []byte, v uint32) {
 }
 
 func normIKE(r ikeResult) string {
-	if r.Phase1 == statusOK && r.Phase2 == statusOK {
+	switch IKEPhaseRank(r.Phase1, r.Phase2) {
+	case 0:
 		return "real"
-	}
-	if r.Phase1 == statusOK {
+	case 1:
 		return "p1"
 	}
 	switch r.Phase1 {
@@ -494,6 +478,9 @@ func freshRank(fresh, firewall string) int {
 }
 
 func (h nordHit) rtt() int {
+	if h.IKE == "real" && h.IKEMS >= 0 {
+		return h.IKEMS
+	}
 	best := -1
 	consider := func(st string, n int) {
 		if (st == "real" || st == "p1") && n >= 0 && (best < 0 || n < best) {
@@ -523,11 +510,11 @@ var nordCols = []string{
 	"ovpn_tcp", "ovpn_tcp_detail", "ovpn_tcp_ms",
 	"ovpn_udp53", "ovpn_udp53_detail", "ovpn_udp53_ms",
 	"ovpn_tcp80", "ovpn_tcp80_detail", "ovpn_tcp80_ms",
-	"ike", "ike_port", "ike_phase1", "ike_phase2", "ike_auth", "ike_ms",
+	"ike", "ike_port", "ike_phase1", "ike_phase2", "ike_auth", "ike_ms", "ike_remote_id",
 	"rtt_ms",
 }
 
-func flattenNord(hits []nordHit) ([]map[string]string, []string) {
+func flattenNord(hits []nordHit, includeProvider bool) ([]map[string]string, []string) {
 	svcSet := map[string]struct{}{}
 	for _, h := range hits {
 		for _, s := range h.Server.Services {
@@ -539,7 +526,11 @@ func flattenNord(hits []nordHit) ([]map[string]string, []string) {
 		svcCols = append(svcCols, "svc_"+s)
 	}
 	sort.Strings(svcCols)
-	cols := append(append([]string{}, nordCols...), svcCols...)
+	var cols []string
+	if includeProvider {
+		cols = append(cols, "provider")
+	}
+	cols = append(append(cols, nordCols...), svcCols...)
 	rows := make([]map[string]string, 0, len(hits))
 	for _, h := range hits {
 		s := h.Server
@@ -560,7 +551,10 @@ func flattenNord(hits []nordHit) ([]map[string]string, []string) {
 			"ovpn_tcp80": or(h.T80, "skip"), "ovpn_tcp80_detail": h.T80Detail, "ovpn_tcp80_ms": ms(h.T80MS),
 			"ike": or(h.IKE, "skip"), "ike_port": portStr(h.IKEPort),
 			"ike_phase1": h.IKEPhase1, "ike_phase2": h.IKEPhase2, "ike_auth": h.IKEAuth,
-			"ike_ms": ms(h.IKEMS), "rtt_ms": rttCell(h),
+			"ike_ms": ms(h.IKEMS), "ike_remote_id": h.RemoteID, "rtt_ms": rttCell(h),
+		}
+		if includeProvider {
+			row["provider"] = h.Provider
 		}
 		for _, c := range svcCols {
 			row[c] = "no"
@@ -681,8 +675,12 @@ func summarizeNord(hits []nordHit) {
 		if h.Fresh != "yes" {
 			continue
 		}
+		label := h.Server.Hostname
+		if h.Provider != "" {
+			label = h.Provider + " / " + label
+		}
 		fmt.Fprintf(os.Stderr, "  %s  %s  load %d  %s  wg %s  ovpn %s/%s  ike %s %s\n",
-			h.Server.Hostname, h.Server.IP, h.Server.Load, h.Firewall,
+			label, h.Server.IP, h.Server.Load, h.Firewall,
 			h.WG, h.OUDP, h.OTCP, h.IKE, h.IKEAuth)
 		n++
 		if n == 8 {
@@ -703,12 +701,23 @@ func loadNord(ctx context.Context, refresh bool, ttl time.Duration) ([]nordServe
 	}
 	list, err := fetchNord(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", time.Time{}, ctx.Err()
+		}
+		fmt.Fprintf(os.Stderr, "Nord API failed (%v); trying GitHub snapshot\n", err)
+		mirror, mirrorErr := fetchNordMirror(ctx)
+		if mirrorErr == nil && len(mirror) > 0 {
+			if cacheErr := writeNordCache(path, mirror); cacheErr != nil {
+				fmt.Fprintf(os.Stderr, "not caching GitHub snapshot: %v\n", cacheErr)
+			}
+			return mirror, "GitHub snapshot", time.Now().UTC(), nil
+		}
+		if mirrorErr != nil {
+			fmt.Fprintf(os.Stderr, "GitHub snapshot failed (%v); trying stale cache\n", mirrorErr)
+		}
 		if list, fetched, ok := readNordCache(path, 365*24*time.Hour, time.Now()); ok {
 			fmt.Fprintf(os.Stderr, "download failed (%v); using stale cache\n", err)
 			return list, nordCacheSource(list, "stale "+path), fetched, nil
-		}
-		if ctx.Err() != nil {
-			return nil, "", time.Time{}, ctx.Err()
 		}
 		fmt.Fprintf(os.Stderr, "Nord API failed (%v); trying gluetun-servers fallback\n", err)
 		catalog, fallbackErr := fetchGluetun(ctx, "nordvpn")
@@ -730,12 +739,40 @@ func loadNord(ctx context.Context, refresh bool, ttl time.Duration) ([]nordServe
 	return list, "download", time.Now().UTC(), nil
 }
 
+func fetchNordMirror(ctx context.Context) ([]nordServer, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, nordMirror, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "vpnban/"+Version)
+	resp, err := nordClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &statusErr{code: resp.StatusCode}
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return nil, err
+	}
+	list, err := parseNord(body)
+	if err != nil {
+		return nil, err
+	}
+	if len(list) == 0 {
+		return nil, errors.New("GitHub snapshot contains no servers")
+	}
+	return list, nil
+}
+
 func nordCachePath() (string, error) {
-	home, err := os.UserHomeDir()
+	dir, err := cacheBase()
 	if err != nil {
 		return "nord-full-cache.json", nil
 	}
-	dir := filepath.Join(home, ".cache", "nordike")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}

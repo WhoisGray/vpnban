@@ -230,6 +230,8 @@ NordVPN discovery is cached under `~/.cache/nordike` for six hours by default. W
 
 In custom-file discovery, if DNS returns only private addresses, vpnban stops by default. Check your VPN and resolver settings before retrying. `-allow-poisoned` overrides this safeguard when that behavior is intentional.
 
+On networks that forge DNS answers, resolve over HTTPS instead: `-dns https://1.1.1.1/dns-query`. Probes also resist forged replies: one is resent once if nothing comes back by half the timeout, and an IKEv2 or OpenVPN reply that fails validation is recorded as a decoy while the probe keeps waiting for the real server's reply. In the terminal menu, choose **Heavy filtering** to get longer timeouts (and DoH for file scans).
+
 ## Options
 
 | Flag | Default | Purpose |
@@ -253,7 +255,7 @@ In custom-file discovery, if DNS returns only private addresses, vpnban stops by
 | `-ike-id` | Mode-dependent | IKE_AUTH remote identity |
 | `-file` | — | Input catalog, host list, or saved results |
 | `-phase` | Automatic | `1` discovery, `2` probing, `all` both |
-| `-dns` | `1.1.1.1:53` | Discovery DNS resolver |
+| `-dns` | `1.1.1.1:53` | Discovery DNS resolver, or a DNS-over-HTTPS URL such as `https://1.1.1.1/dns-query` |
 | `-allow-poisoned` | `false` | Continue despite private DNS answers |
 | `-json`, `-csv`, `-xlsx` | Mode-dependent | Report paths |
 | `-version` | — | Print version and exit |

@@ -17,30 +17,33 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/whoisGray/vpnban/internal/workers"
 )
 
 const gluetunBase = "https://raw.githubusercontent.com/qdm12/gluetun-servers/main/pkg/servers/"
 
-var gluetunProviders = []string{
+var GluetunProviders = []string{
 	"airvpn", "cyberghost", "expressvpn", "fastestvpn", "giganews", "hidemyass",
 	"ipvanish", "ivpn", "mullvad", "ovpn", "privado", "private internet access",
 	"privatevpn", "protonvpn", "purevpn", "slickvpn", "surfshark", "torguard",
 	"vpn unlimited", "vpnsecure", "vyprvpn", "windscribe",
 }
 
-type gluetunOpts struct {
-	name, country, proto, ikeUser, ikeID, jsonPath, csvPath, xlsxPath string
-	refresh                                                           bool
-	ttl, ikeTimeout, tcpTimeout                                       time.Duration
-	limit, conc                                                       int
-	saw                                                               map[string]bool
+type GluetunOpts struct {
+	Name, Country, Proto, IKEUser, IKEID, JSONPath, CSVPath, XLSXPath string
+	Refresh                                                           bool
+	TTL, IKETimeout, TCPTimeout                                       time.Duration
+	Limit                                                             int
+	Conc                                                              workers.Policy
+	Saw                                                               map[string]bool
 }
 
-func (o *gluetunOpts) seen(name string) {
-	if o.saw == nil {
-		o.saw = make(map[string]bool)
+func (o *GluetunOpts) Seen(name string) {
+	if o.Saw == nil {
+		o.Saw = make(map[string]bool)
 	}
-	o.saw[name] = true
+	o.Saw[name] = true
 }
 
 type gluetunServer struct {
@@ -72,22 +75,22 @@ type gluetunCache struct {
 	Catalog gluetunCatalog `json:"catalog"`
 }
 
-func canonicalProvider(name string) (string, error) {
+func CanonicalProvider(name string) (string, error) {
 	name = strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(name))), " ")
-	for _, valid := range gluetunProviders {
+	for _, valid := range GluetunProviders {
 		if name == valid {
 			return name, nil
 		}
 	}
-	return "", fmt.Errorf("unknown provider %q (supported: %s)", name, strings.Join(gluetunProviders, ", "))
+	return "", fmt.Errorf("unknown provider %q (supported: %s)", name, strings.Join(GluetunProviders, ", "))
 }
 
 func gluetunCachePath(name string) (string, error) {
-	home, err := os.UserHomeDir()
+	base, err := cacheBase()
 	if err != nil {
 		return name + "-gluetun-cache.json", nil
 	}
-	dir := filepath.Join(home, ".cache", "nordike", "gluetun")
+	dir := filepath.Join(base, "gluetun")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -257,63 +260,43 @@ func gluetunTargets(name string, list []gluetunServer, country string, scan scan
 	return out
 }
 
-func runGluetun(o gluetunOpts) error {
-	name, err := canonicalProvider(o.name)
+func scanGluetun(ctx context.Context, o GluetunOpts) (ProviderScan, error) {
+	name := o.Name
+	if !o.Saw["ike-user"] {
+		o.IKEUser = "this is health check"
+	}
+	if !o.Saw["ike-id"] {
+		o.IKEID = ""
+	}
+	scan, err := parseScanProtos(o.Proto)
 	if err != nil {
-		return err
+		return ProviderScan{}, err
 	}
-	if o.conc < 1 {
-		o.conc = 1
-	}
-	if !o.saw["c"] {
-		o.conc = 32
-	}
-	if !o.saw["ike-user"] {
-		o.ikeUser = "this is health check"
-	}
-	if !o.saw["ike-id"] {
-		o.ikeID = ""
-	}
-	if !o.saw["json"] {
-		o.jsonPath = strings.ReplaceAll(name, " ", "-") + "-results.json"
-	}
-	if !o.saw["csv"] {
-		o.csvPath = strings.ReplaceAll(name, " ", "-") + "-results.csv"
-	}
-	if !o.saw["xlsx"] {
-		o.xlsxPath = strings.ReplaceAll(name, " ", "-") + "-results.xlsx"
-	}
-	scan, err := parseScanProtos(o.proto)
+	c, source, fetched, err := loadGluetun(ctx, name, o.Refresh, o.TTL)
 	if err != nil {
-		return err
+		return ProviderScan{}, err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-	c, source, fetched, err := loadGluetun(ctx, name, o.refresh, o.ttl)
-	if err != nil {
-		return err
-	}
-	targets := gluetunTargets(name, c.Servers, o.country, scan, o.limit, o.ikeID)
-	fmt.Fprintf(os.Stderr, "%s: %d catalog entries from %s (%s), probing %d endpoints (%s), workers %d\n", name, len(c.Servers), source, fetched.Format(time.RFC3339), len(targets), scan.label(), o.conc)
+	targets := gluetunTargets(name, c.Servers, o.Country, scan, o.Limit, o.IKEID)
+	fmt.Fprintf(os.Stderr, "%s: %d catalog entries from %s (%s), probing %d endpoints (%s), workers %s\n", name, len(c.Servers), source, fetched.Format(time.RFC3339), len(targets), scan.label(), o.Conc)
 	prime, _ := new(big.Int).SetString(modp2048, 16)
 	if scan.onIKE() {
 		warmIKE(prime, 32)
 	}
 	var pool *udpPool
 	if scan.needsUDP() {
-		poolN := o.conc / 8
+		poolN := min(o.Conc.Limit, len(targets)) / 8
 		if poolN < 4 {
 			poolN = 4
 		}
 		pool, err = newUDPPool(poolN)
 		if err != nil {
-			return err
+			return ProviderScan{}, err
 		}
 		defer pool.Close()
 	}
 	var mu sync.Mutex
 	done := 0
-	hits := parallel(targets, o.conc, func(t gluetunTarget) nordHit {
+	hits := workers.Map(targets, o.Conc, func(t gluetunTarget) nordHit {
 		h := probeGluetunTarget(ctx, pool, prime, t, scan, o)
 		mu.Lock()
 		done++
@@ -321,24 +304,12 @@ func runGluetun(o gluetunOpts) error {
 		mu.Unlock()
 		return h
 	})
-	sort.SliceStable(hits, func(i, j int) bool {
-		a, b := freshRank(hits[i].Fresh, hits[i].Firewall), freshRank(hits[j].Fresh, hits[j].Firewall)
-		if a != b {
-			return a < b
-		}
-		return hits[i].rtt() < hits[j].rtt()
-	})
-	rows, cols := flattenNord(hits)
-	if err := writeNord(o.jsonPath, o.csvPath, o.xlsxPath, "gluetun-servers/"+name+" ("+source+")", fetched, rows, cols); err != nil {
-		return err
-	}
-	summarizeNord(hits)
-	return nil
+	return ProviderScan{hits: hits, source: "gluetun-servers/" + name + " (" + source + ")", fetched: fetched}, nil
 }
 
-func probeGluetunTarget(ctx context.Context, pool *udpPool, prime *big.Int, t gluetunTarget, scan scanProtos, o gluetunOpts) nordHit {
+func probeGluetunTarget(ctx context.Context, pool *udpPool, prime *big.Int, t gluetunTarget, scan scanProtos, o GluetunOpts) nordHit {
 	s := t.server
-	h := nordHit{Server: s, HasWG: hasTech(s.Tech, "wireguard_udp"), HasOUDP: hasTech(s.Tech, "openvpn_udp"),
+	h := nordHit{Server: s, RemoteID: t.remoteID, HasWG: hasTech(s.Tech, "wireguard_udp"), HasOUDP: hasTech(s.Tech, "openvpn_udp"),
 		HasOTCP: hasTech(s.Tech, "openvpn_tcp"), HasIKE: scan.onIKE(), WG: "skip", OUDP: "skip", OTCP: "skip", IKE: "skip",
 		U53: "skip", T80: "skip", WGMS: -1, OUDPMS: -1, OTCPMS: -1, IKEMS: -1, U53MS: -1, T80MS: -1}
 	if ctx.Err() != nil {
@@ -348,27 +319,27 @@ func probeGluetunTarget(ctx context.Context, pool *udpPool, prime *big.Int, t gl
 	var wg sync.WaitGroup
 	if h.HasWG && scan.onWG() {
 		wg.Add(1)
-		go func() { defer wg.Done(); h.WG, h.WGDetail, h.WGMS = probeWG(ctx, pool, s.IP, s.WGPub, o.ikeTimeout) }()
+		go func() { defer wg.Done(); h.WG, h.WGDetail, h.WGMS = probeWG(ctx, pool, s.IP, s.WGPub, o.IKETimeout) }()
 	}
 	if h.HasOUDP && scan.onOUDP() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			h.OUDP, h.OUDPDetail, h.OUDPMS = probeOVPNUDP(ctx, pool, s.IP, t.udpPort, o.ikeTimeout)
+			h.OUDP, h.OUDPDetail, h.OUDPMS = probeOVPNUDP(ctx, pool, s.IP, t.udpPort, o.IKETimeout)
 		}()
 	}
 	if h.HasOTCP && scan.onOTCP() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			h.OTCP, h.OTCPDetail, h.OTCPMS = probeOVPNTCP(ctx, s.IP, t.tcpPort, o.tcpTimeout)
+			h.OTCP, h.OTCPDetail, h.OTCPMS = probeOVPNTCP(ctx, s.IP, t.tcpPort, o.TCPTimeout)
 		}()
 	}
 	if scan.onIKE() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r := probeIKE(s.IP, prime, o.ikeUser, t.remoteID, o.ikeTimeout)
+			r := probeIKE(s.IP, prime, o.IKEUser, t.remoteID, o.IKETimeout)
 			h.IKE = normIKE(r)
 			h.IKEPhase1, h.IKEPhase2, h.IKEAuth = r.Phase1, r.Phase2, r.AuthStatus
 			h.IKEPort = r.Port
@@ -381,11 +352,36 @@ func probeGluetunTarget(ctx context.Context, pool *udpPool, prime *big.Int, t gl
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			h.U53, h.U53Detail, h.U53MS = probeOVPNUDP(ctx, pool, s.IP, portDNS, o.ikeTimeout)
+			h.U53, h.U53Detail, h.U53MS = probeOVPNUDP(ctx, pool, s.IP, portDNS, o.IKETimeout)
 		}()
-		go func() { defer wg.Done(); h.T80, h.T80Detail, h.T80MS = probeOVPNTCP(ctx, s.IP, portHTTP, o.tcpTimeout) }()
+		go func() { defer wg.Done(); h.T80, h.T80Detail, h.T80MS = probeOVPNTCP(ctx, s.IP, portHTTP, o.TCPTimeout) }()
 	}
 	wg.Wait()
 	h.Fresh, h.Firewall = scoreHit(h)
 	return h
+}
+
+func RunGluetun(o GluetunOpts) error {
+	name, err := CanonicalProvider(o.Name)
+	if err != nil {
+		return err
+	}
+	o.Name = name
+	if !o.Saw["json"] {
+		o.JSONPath = strings.ReplaceAll(name, " ", "-") + "-results.json"
+	}
+	if !o.Saw["csv"] {
+		o.CSVPath = strings.ReplaceAll(name, " ", "-") + "-results.csv"
+	}
+	if !o.Saw["xlsx"] {
+		o.XLSXPath = strings.ReplaceAll(name, " ", "-") + "-results.xlsx"
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	result, err := scanGluetun(ctx, o)
+	if err != nil {
+		return err
+	}
+	_, err = result.Write(o.JSONPath, o.CSVPath, o.XLSXPath, false)
+	return err
 }

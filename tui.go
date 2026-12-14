@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,8 @@ import (
 	"strings"
 
 	"golang.org/x/term"
+
+	"github.com/whoisGray/vpnban/pkg/engine"
 )
 
 var errMenuBack = errors.New("back")
@@ -37,7 +40,7 @@ func (u terminalUI) ask(label, fallback string) (string, error) {
 	}
 	fmt.Fprint(u.output, ": ")
 	line, err := u.readLine()
-	return or(strings.TrimSpace(line), fallback), err
+	return cmp.Or(strings.TrimSpace(line), fallback), err
 }
 
 func (u terminalUI) readLine() (string, error) {
@@ -184,8 +187,8 @@ func (u terminalUI) run() error {
 }
 
 func (u terminalUI) chooseProvider(allowAll bool) (string, error) {
-	providers := append([]string{"nordvpn"}, gluetunProviders...)
-	labels := append([]string{"NordVPN"}, gluetunProviders...)
+	providers := append([]string{"nordvpn"}, engine.GluetunProviders...)
+	labels := append([]string{"NordVPN"}, engine.GluetunProviders...)
 	if allowAll {
 		providers = append([]string{""}, providers...)
 		labels = append([]string{"All providers"}, labels...)
@@ -224,6 +227,11 @@ func (u terminalUI) providerWizard() error {
 	if err != nil {
 		return err
 	}
+	extra, err := u.networkMode(false)
+	if err != nil {
+		return err
+	}
+	args = append(args, extra...)
 	if status := runScanCLI(append(args, "-limit", limit)); status != 0 {
 		return fmt.Errorf("scan exited with status %d", status)
 	}
@@ -239,10 +247,32 @@ func (u terminalUI) fileWizard() error {
 	if err != nil {
 		return err
 	}
-	if status := runScanCLI([]string{"-file", path, "-phase", []string{"", "1", "2", "all"}[n]}); status != 0 {
+	extra, err := u.networkMode(true)
+	if err != nil {
+		return err
+	}
+	if status := runScanCLI(append([]string{"-file", path, "-phase", []string{"", "1", "2", "all"}[n]}, extra...)); status != 0 {
 		return fmt.Errorf("scan exited with status %d", status)
 	}
 	return nil
+}
+
+// networkMode returns scan flags for the network the user is on. Heavy filtering
+// trades speed for fewer false "silent" results and, with DNS, forged answers.
+func (u terminalUI) networkMode(dns bool) ([]string, error) {
+	heavy := "Heavy filtering (longer timeouts)"
+	if dns {
+		heavy = "Heavy filtering (DNS over HTTPS, longer timeouts)"
+	}
+	n, err := u.menu("Network", []string{"Normal (fastest)", heavy})
+	if err != nil || n == 0 {
+		return nil, err
+	}
+	args := []string{"-ike-timeout", "2500ms", "-tcp-timeout", "3s"}
+	if dns {
+		args = append(args, "-dns", "https://1.1.1.1/dns-query")
+	}
+	return args, nil
 }
 
 func (u terminalUI) profileWizard() error {

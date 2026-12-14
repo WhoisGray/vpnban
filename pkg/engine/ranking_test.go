@@ -1,4 +1,4 @@
-package main
+package engine
 
 import (
 	"slices"
@@ -25,17 +25,17 @@ func TestProviderRankingPrefersBothPhasesThenIKELatency(t *testing.T) {
 
 func TestFileExportsRespectProbeOrder(t *testing.T) {
 	fast, slow, instant := 15, 90, 1
-	probes := []probe{
+	probes := []Probe{
 		{Domain: "partial.example", Phase1: statusOK, AvgMS: &instant},
 		{Domain: "slow.example", Phase1: statusOK, Phase2: statusOK, AvgMS: &slow},
 		{Domain: "fast.example", Phase1: statusOK, Phase2: statusOK, IKEMS: &fast},
 	}
-	entries := make([]entry, 0, len(probes)+1)
+	entries := make([]Entry, 0, len(probes)+1)
 	for _, domain := range []string{"unresolved.example", "slow.example", "partial.example", "fast.example"} {
-		entries = append(entries, entry{Domain: domain, Fields: map[string]string{"domain": domain}})
+		entries = append(entries, Entry{Domain: domain, Fields: map[string]string{"domain": domain}})
 	}
-	sortProbes(probes)
-	rows := exportRows(entries, probes, nil)
+	SortProbes(probes)
+	rows := ExportRows(entries, probes, nil)
 	got := make([]string, len(rows))
 	for i, row := range rows {
 		got[i] = row["domain"]

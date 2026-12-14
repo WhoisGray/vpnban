@@ -2,12 +2,14 @@ package engine
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"math/big"
 	"net"
 	"net/netip"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,15 +68,16 @@ func LoadInput(path string) ([]Entry, []Probe, string, error) {
 	return ParseInputContent(string(raw))
 }
 
+// ParseInputContent parses the text of a host list, catalog, or results file.
 func ParseInputContent(content string) ([]Entry, []Probe, string, error) {
 	trim := strings.TrimSpace(strings.TrimPrefix(content, "\uFEFF"))
 	if trim == "" {
-		return nil, nil, "", fmt.Errorf("content is empty")
+		return nil, nil, "", fmt.Errorf("file is empty")
 	}
 	if !strings.HasPrefix(trim, "{") && !strings.HasPrefix(trim, "[") {
 		entries := ReadHostList(trim)
 		if len(entries) == 0 {
-			return nil, nil, "", fmt.Errorf("no valid domain found in the text")
+			return nil, nil, "", fmt.Errorf("no valid domain found in the text file")
 		}
 		return entries, nil, "catalog", nil
 	}
@@ -114,11 +117,13 @@ func ParseInputContent(content string) ([]Entry, []Probe, string, error) {
 	if rows, ok := bag["rows"].([]any); ok {
 		return nil, probesFromAny(rows), "results", nil
 	}
-	return nil, nil, "", fmt.Errorf("unrecognized format")
+	return nil, nil, "", fmt.Errorf("unrecognized file format")
 }
 
 var hostSeparators = strings.NewReplacer(",", " ", ";", " ")
 
+// readHostList reads a text file like server.txt: one domain or IPv4 per line.
+// Blank lines and # comments are ignored. Several hosts on one line may be separated by spaces or commas.
 func ReadHostList(text string) []Entry {
 	var out []Entry
 	seen := map[string]bool{}
@@ -261,6 +266,9 @@ func ReadList(source string, value any) []Entry {
 	return out
 }
 
+// readSavedCatalog reads the catalog archive this tool stores in its own output
+// (an array of entries with flat or nested fields). Like a raw catalog, this
+// input can run phase 1 and phase 2.
 func ReadSavedCatalog(value any) []Entry {
 	list, ok := value.([]any)
 	if !ok {
@@ -339,10 +347,7 @@ func UniqueDomains(entries []Entry) []Entry {
 func Discover(domains []Entry, dnsAddr string, conc int, allowPoison bool) []Resolved {
 	resolver := &net.Resolver{
 		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			d := net.Dialer{Timeout: 4 * time.Second}
-			return d.DialContext(ctx, "udp", dnsAddr)
-		},
+		Dial:     resolverDial(dnsAddr),
 	}
 	var done atomic.Int64
 	total := len(domains)
@@ -416,6 +421,34 @@ func TargetsFrom(rows []Resolved) []Probe {
 	return out
 }
 
+func IKEPhaseRank(phase1, phase2 string) int {
+	if phase1 != statusOK {
+		return 2
+	}
+	if phase2 != statusOK {
+		return 1
+	}
+	return 0
+}
+
+func probeRTT(p Probe) *int {
+	if p.AvgMS != nil {
+		return p.AvgMS
+	}
+	return p.IKEMS
+}
+
+func SortProbes(probes []Probe) {
+	sort.SliceStable(probes, func(i, j int) bool {
+		a, b := probes[i], probes[j]
+		if ar, br := IKEPhaseRank(a.Phase1, a.Phase2), IKEPhaseRank(b.Phase1, b.Phase2); ar != br {
+			return ar < br
+		}
+		ar, br := probeRTT(a), probeRTT(b)
+		return ar != nil && (br == nil || *ar < *br)
+	})
+}
+
 func Scan(items []Probe, conc int, ikeUser, remoteID string, ikeTimeout, tcpTimeout time.Duration) []Probe {
 	var done atomic.Int64
 	total := len(items)
@@ -447,6 +480,9 @@ func Scan(items []Probe, conc int, ikeUser, remoteID string, ikeTimeout, tcpTime
 			ikeRes = probeIKE(item.IP, prime, ikeUser, remoteID, ikeTimeout)
 		}()
 		wg.Wait()
+		item.MinMS, item.AvgMS, item.MaxMS = nil, nil, nil
+		item.Reachable = false
+		item.IKEv2, item.IKEPort, item.IKEMS = false, nil, nil
 		var samples []int
 		if tcp443.ok {
 			samples = append(samples, tcp443.ms)
@@ -580,8 +616,8 @@ func WriteAll(jsonPath, xlsxPath, csvPath string, entries []Entry, probes []Prob
 }
 
 func ExportRows(entries []Entry, probes []Probe, found []Resolved) []map[string]string {
-	byDomain := map[string][]Probe{}
-	for _, item := range probes {
+	byDomain := map[string][]Entry{}
+	for _, item := range entries {
 		byDomain[item.Domain] = append(byDomain[item.Domain], item)
 	}
 	ipsByDomain := map[string]Resolved{}
@@ -619,40 +655,29 @@ func ExportRows(entries []Entry, probes []Probe, found []Resolved) []map[string]
 		}
 		rows = append(rows, row)
 	}
-	if len(entries) == 0 {
-		for i := range probes {
-			push(ProbeMeta(&probes[i]), &probes[i], nil, nil, "")
-		}
-		return rows
-	}
-	for _, item := range entries {
+	for i := range probes {
+		item := &probes[i]
 		seen[item.Domain] = true
-		disc, ok := ipsByDomain[item.Domain]
 		list := byDomain[item.Domain]
 		if len(list) == 0 {
-			var ips, poisonedIPs []string
-			errText := ""
-			if ok {
-				ips, poisonedIPs, errText = disc.IPs, disc.Poisoned, disc.Err
-			}
-			push(item.Fields, nil, ips, poisonedIPs, errText)
+			push(ProbeMeta(item), item, nil, nil, "")
 			continue
 		}
-		for i := range list {
-			push(item.Fields, &list[i], nil, nil, "")
+		for _, original := range list {
+			push(original.Fields, item, nil, nil, "")
 		}
 	}
-	for domain, list := range byDomain {
-		if seen[domain] {
-			continue
-		}
-		for i := range list {
-			push(ProbeMeta(&list[i]), &list[i], nil, nil, "")
+	for _, item := range entries {
+		if !seen[item.Domain] {
+			disc := ipsByDomain[item.Domain]
+			push(item.Fields, nil, disc.IPs, disc.Poisoned, disc.Err)
 		}
 	}
 	return rows
 }
 
+// probeMeta copies the main catalog fields off the probe so name, country, and
+// region columns stay filled when the input file is only probe results.
 func ProbeMeta(item *Probe) map[string]string {
 	fields := map[string]string{}
 	for k, v := range item.Fields {
@@ -673,19 +698,79 @@ func ProbeMeta(item *Probe) map[string]string {
 	return fields
 }
 
+func writeCSV(path string, cols []string, rows []map[string]string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write([]byte{0xEF, 0xBB, 0xBF}); err != nil {
+		return err
+	}
+	w := csv.NewWriter(f)
+	if err := w.Write(cols); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		rec := make([]string, len(cols))
+		for i, col := range cols {
+			rec[i] = row[col]
+		}
+		if err := w.Write(rec); err != nil {
+			return err
+		}
+	}
+	w.Flush()
+	return w.Error()
+}
+
+func columns(rows []map[string]string) []string {
+	preferred := []string{
+		"source", "name", "description", "region", "country_code", "domain", "ip", "ips",
+		"min_ms", "avg_ms", "max_ms", "reachable", "ikev2", "phase1", "phase2", "auth_status",
+		"ike_port", "ike_ms", "poisoned_ips", "dns_error",
+	}
+	seen := map[string]bool{}
+	var cols []string
+	for _, col := range preferred {
+		for _, row := range rows {
+			if _, ok := row[col]; ok {
+				cols = append(cols, col)
+				seen[col] = true
+				break
+			}
+		}
+	}
+	extra := map[string]bool{}
+	for _, row := range rows {
+		for key := range row {
+			if !seen[key] {
+				extra[key] = true
+			}
+		}
+	}
+	var rest []string
+	for key := range extra {
+		rest = append(rest, key)
+	}
+	sort.Strings(rest)
+	return append(cols, rest...)
+}
+
 func Summarize(probes []Probe) {
 	p2Good, p1Only, dead := 0, 0, 0
 	var best *Probe
 	for i := range probes {
 		item := &probes[i]
-		if item.Phase2 == statusOK {
+		switch IKEPhaseRank(item.Phase1, item.Phase2) {
+		case 0:
 			p2Good++
-			if best == nil || (item.AvgMS != nil && best.AvgMS != nil && *item.AvgMS < *best.AvgMS) {
+			if best == nil {
 				best = item
 			}
-		} else if item.Phase1 == statusOK {
+		case 1:
 			p1Only++
-		} else {
+		default:
 			dead++
 		}
 	}
@@ -695,58 +780,10 @@ func Summarize(probes []Probe) {
 		if best.IKEPort != nil {
 			ikePort = *best.IKEPort
 		}
-		avgMS := 0
-		if best.AvgMS != nil {
-			avgMS = *best.AvgMS
+		rtt := "RTT unavailable"
+		if ms := probeRTT(*best); ms != nil {
+			rtt = fmt.Sprintf("%dms", *ms)
 		}
-		fmt.Fprintf(os.Stderr, "🏆 best real server: %s  %s  %dms  IKEv2:%d (%s)\n", best.IP, best.Name, avgMS, ikePort, best.AuthStatus)
+		fmt.Fprintf(os.Stderr, "🏆 best real server: %s  %s  %s  IKEv2:%d (%s)\n", best.IP, best.Name, rtt, ikePort, best.AuthStatus)
 	}
-}
-
-// Backward compatibility aliases for internal engine tests
-type entry = Entry
-type resolved = Resolved
-type probe = Probe
-
-func loadInput(path string) ([]Entry, []Probe, string, error) {
-	return LoadInput(path)
-}
-func readHostList(text string) []Entry {
-	return ReadHostList(text)
-}
-func normalizeHost(raw string) (string, bool) {
-	return NormalizeHost(raw)
-}
-func validDomain(s string) bool {
-	return ValidDomain(s)
-}
-func readCatalog(bag map[string]any) []Entry {
-	return ReadCatalog(bag)
-}
-func readSavedCatalog(value any) []Entry {
-	return ReadSavedCatalog(value)
-}
-func uniqueDomains(entries []Entry) []Entry {
-	return UniqueDomains(entries)
-}
-func discover(domains []Entry, dnsAddr string, conc int, allowPoison bool) []Resolved {
-	return Discover(domains, dnsAddr, conc, allowPoison)
-}
-func targetsFrom(rows []Resolved) []Probe {
-	return TargetsFrom(rows)
-}
-func scan(items []Probe, conc int, ikeUser, remoteID string, ikeTimeout, tcpTimeout time.Duration) []Probe {
-	return Scan(items, conc, ikeUser, remoteID, ikeTimeout, tcpTimeout)
-}
-func writeAll(jsonPath, xlsxPath, csvPath string, entries []Entry, probes []Probe, found []Resolved) {
-	WriteAll(jsonPath, xlsxPath, csvPath, entries, probes, found)
-}
-func exportRows(entries []Entry, probes []Probe, found []Resolved) []map[string]string {
-	return ExportRows(entries, probes, found)
-}
-func probeMeta(item *Probe) map[string]string {
-	return ProbeMeta(item)
-}
-func summarize(probes []Probe) {
-	Summarize(probes)
 }

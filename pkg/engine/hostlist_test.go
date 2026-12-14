@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,7 +21,7 @@ func TestLoadHostList(t *testing.T) {
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	entries, probes, kind, err := loadInput(path)
+	entries, probes, kind, err := LoadInput(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +54,7 @@ func TestLoadHostListRejectsEmpty(t *testing.T) {
 	if err := os.WriteFile(path, []byte("# only a comment\n\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := loadInput(path); err == nil {
+	if _, _, _, err := LoadInput(path); err == nil {
 		t.Fatal("expected an error for a text file with no hosts")
 	}
 }
@@ -65,7 +66,7 @@ func TestLoadJSONCatalogStillWorks(t *testing.T) {
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	entries, _, kind, err := loadInput(path)
+	entries, _, kind, err := LoadInput(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,15 +76,15 @@ func TestLoadJSONCatalogStillWorks(t *testing.T) {
 }
 
 func TestDiscoverLiteralIPv4SkipsDNS(t *testing.T) {
-	rows := discover([]entry{{Domain: "1.2.3.4", Name: "1.2.3.4"}}, "127.0.0.1:1", 1, false)
+	rows := Discover([]Entry{{Domain: "1.2.3.4", Name: "1.2.3.4"}}, "127.0.0.1:1", 1, false)
 	if len(rows) != 1 || len(rows[0].IPs) != 1 || rows[0].IPs[0] != "1.2.3.4" || len(rows[0].Poisoned) != 0 {
 		t.Fatalf("public ip: %+v", rows)
 	}
-	rows = discover([]entry{{Domain: "10.10.0.1", Name: "10.10.0.1"}}, "127.0.0.1:1", 1, false)
+	rows = Discover([]Entry{{Domain: "10.10.0.1", Name: "10.10.0.1"}}, "127.0.0.1:1", 1, false)
 	if len(rows) != 1 || len(rows[0].IPs) != 0 || len(rows[0].Poisoned) != 1 || rows[0].Poisoned[0] != "10.10.0.1" {
 		t.Fatalf("poisoned ip: %+v", rows)
 	}
-	rows = discover([]entry{{Domain: "10.10.0.1", Name: "10.10.0.1"}}, "127.0.0.1:1", 1, true)
+	rows = Discover([]Entry{{Domain: "10.10.0.1", Name: "10.10.0.1"}}, "127.0.0.1:1", 1, true)
 	if len(rows) != 1 || len(rows[0].IPs) != 1 || rows[0].IPs[0] != "10.10.0.1" {
 		t.Fatalf("allow poisoned: %+v", rows)
 	}
@@ -94,7 +95,7 @@ func TestLoadServerTxt(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Skip("local catalog not in the checkout:", path)
 	}
-	entries, probes, kind, err := loadInput(path)
+	entries, probes, kind, err := LoadInput(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,10 +120,25 @@ func TestLoadServerTxt(t *testing.T) {
 	}
 }
 
-func domainsOf(entries []entry) []string {
+func domainsOf(entries []Entry) []string {
 	out := make([]string, len(entries))
 	for i, item := range entries {
 		out[i] = item.Domain
 	}
 	return out
+}
+
+func BenchmarkReadHostList(b *testing.B) {
+	var input strings.Builder
+	for i := 0; i < 4096; i++ {
+		fmt.Fprintf(&input, "host-%d.example.test\n", i)
+	}
+	text := input.String()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := len(ReadHostList(text)); got != 4096 {
+			b.Fatalf("parsed %d hosts", got)
+		}
+	}
 }

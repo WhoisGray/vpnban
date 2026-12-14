@@ -13,6 +13,12 @@ import (
 	"testing"
 )
 
+// Report cell values written by the engine, used as fixture data.
+const (
+	statusOK      = "✅ ok"
+	statusNoReply = "⏳ no reply"
+)
+
 func TestAppleProfileUsesOnlyTheSelectedProvidersVerifiedServers(t *testing.T) {
 	dir := t.TempDir()
 	report := filepath.Join(dir, "all-providers-results.json")

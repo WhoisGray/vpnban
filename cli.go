@@ -5,9 +5,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+
+	"github.com/whoisGray/vpnban/pkg/engine"
 )
 
 func main() {
+	engine.Version = version
 	os.Exit(runCLI(os.Args[1:]))
 }
 

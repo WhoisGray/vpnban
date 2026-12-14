@@ -1,4 +1,4 @@
-package main
+package engine
 
 import (
 	"context"
@@ -15,13 +15,13 @@ import (
 
 var errNordLoad = errors.New("-load must be between 0 and 100")
 
-type providerScan struct {
+type ProviderScan struct {
 	hits    []nordHit
 	source  string
 	fetched time.Time
 }
 
-func (s providerScan) write(jsonPath, csvPath, xlsxPath string, includeProvider bool) ([]map[string]string, error) {
+func (s ProviderScan) Write(jsonPath, csvPath, xlsxPath string, includeProvider bool) ([]map[string]string, error) {
 	sortNordHits(s.hits)
 	rows, cols := flattenNord(s.hits, includeProvider)
 	if err := writeNord(jsonPath, csvPath, xlsxPath, s.source, s.fetched, rows, cols); err != nil {
@@ -54,22 +54,22 @@ func sortNordHits(hits []nordHit) {
 	})
 }
 
-func runAllProviders(nord nordOpts, gluetun gluetunOpts) error {
-	protocols, err := parseScanProtos(nord.proto)
+func RunAllProviders(nord NordOpts, gluetun GluetunOpts) error {
+	protocols, err := parseScanProtos(nord.Proto)
 	if err != nil {
 		return err
 	}
-	if nord.maxLoad < 0 || nord.maxLoad > 100 {
+	if nord.MaxLoad < 0 || nord.MaxLoad > 100 {
 		return errNordLoad
 	}
-	if !nord.saw["json"] {
-		nord.jsonPath = "all-providers-results.json"
+	if !nord.Saw["json"] {
+		nord.JSONPath = "all-providers-results.json"
 	}
-	if !nord.saw["csv"] {
-		nord.csvPath = "all-providers-results.csv"
+	if !nord.Saw["csv"] {
+		nord.CSVPath = "all-providers-results.csv"
 	}
-	if !nord.saw["xlsx"] {
-		nord.xlsxPath = "all-providers-results.xlsx"
+	if !nord.Saw["xlsx"] {
+		nord.XLSXPath = "all-providers-results.xlsx"
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -79,14 +79,14 @@ func runAllProviders(nord nordOpts, gluetun gluetunOpts) error {
 		prime, _ := new(big.Int).SetString(modp2048, 16)
 		warmIKE(prime, 32)
 	}
-	names := append([]string{"nordvpn"}, gluetunProviders...)
+	names := append([]string{"nordvpn"}, GluetunProviders...)
 	// Share the endpoint worker budget across active providers.
-	providerCount := min(4, nord.conc.Limit)
-	nord.conc.Limit /= providerCount
-	gluetun.conc = nord.conc
+	providerCount := min(4, nord.Conc.Limit)
+	nord.Conc.Limit /= providerCount
+	gluetun.Conc = nord.Conc
 
 	type outcome struct {
-		scan providerScan
+		scan ProviderScan
 		err  error
 	}
 	results := workers.Map(names, workers.Policy{Limit: providerCount}, func(name string) outcome {
@@ -94,16 +94,16 @@ func runAllProviders(nord nordOpts, gluetun gluetunOpts) error {
 			return outcome{err: err}
 		}
 		if name == "nordvpn" {
-			scan, err := scanNord(ctx, nord)
+			scan, err := ScanNord(ctx, nord)
 			return outcome{scan, err}
 		}
 		opts := gluetun
-		opts.name = name
+		opts.Name = name
 		scan, err := scanGluetun(ctx, opts)
 		return outcome{scan, err}
 	})
 
-	combined := providerScan{source: "NordVPN and gluetun-servers"}
+	combined := ProviderScan{source: "NordVPN and gluetun-servers"}
 	var failures []error
 	for i, result := range results {
 		name := names[i]
@@ -122,7 +122,7 @@ func runAllProviders(nord nordOpts, gluetun gluetunOpts) error {
 	if len(failures) == len(names) {
 		return errors.Join(failures...)
 	}
-	if _, err := combined.write(nord.jsonPath, nord.csvPath, nord.xlsxPath, true); err != nil {
+	if _, err := combined.Write(nord.JSONPath, nord.CSVPath, nord.XLSXPath, true); err != nil {
 		failures = append(failures, err)
 	}
 	if ctx.Err() != nil {

@@ -1,18 +1,14 @@
 package engine
 
 import (
-	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"math"
 	"net"
 	"net/netip"
 	"os"
-	"sort"
 	"strconv"
 	"sync"
-
-	"github.com/whoisGray/vpnban/internal/workers"
 )
 
 var progressMu sync.Mutex
@@ -28,10 +24,6 @@ func progress(label string, n, total int64) {
 		fmt.Fprintln(os.Stderr)
 	}
 	progressMu.Unlock()
-}
-
-func parallel[T any, R any](items []T, n int, fn func(T) R) []R {
-	return workers.Map(items, workers.Policy{Limit: n}, fn)
 }
 
 func literalIPv4(host string) (string, bool) {
@@ -115,66 +107,7 @@ func num(v *int) string {
 
 func yes(v bool) string {
 	if v {
-		return "true"
+		return "yes"
 	}
-	return "false"
-}
-
-func writeCSV(path string, cols []string, rows []map[string]string) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if _, err := f.Write([]byte{0xEF, 0xBB, 0xBF}); err != nil {
-		return err
-	}
-	w := csv.NewWriter(f)
-	if err := w.Write(cols); err != nil {
-		return err
-	}
-	for _, row := range rows {
-		rec := make([]string, len(cols))
-		for i, col := range cols {
-			rec[i] = row[col]
-		}
-		if err := w.Write(rec); err != nil {
-			return err
-		}
-	}
-	w.Flush()
-	return w.Error()
-}
-
-func columns(rows []map[string]string) []string {
-	preferred := []string{
-		"source", "name", "description", "region", "country_code", "domain", "ip", "ips",
-		"min_ms", "avg_ms", "max_ms", "reachable", "ikev2", "phase1", "phase2", "auth_status",
-		"ike_port", "ike_ms", "poisoned_ips", "dns_error",
-	}
-	seen := map[string]bool{}
-	var cols []string
-	for _, col := range preferred {
-		for _, row := range rows {
-			if _, ok := row[col]; ok {
-				cols = append(cols, col)
-				seen[col] = true
-				break
-			}
-		}
-	}
-	extra := map[string]bool{}
-	for _, row := range rows {
-		for key := range row {
-			if !seen[key] {
-				extra[key] = true
-			}
-		}
-	}
-	var rest []string
-	for key := range extra {
-		rest = append(rest, key)
-	}
-	sort.Strings(rest)
-	return append(cols, rest...)
+	return "no"
 }

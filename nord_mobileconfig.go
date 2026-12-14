@@ -14,6 +14,8 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+
+	"github.com/whoisGray/vpnban/pkg/engine"
 )
 
 type profileServer struct {
@@ -73,7 +75,7 @@ func selectNordProfileServers(rows []map[string]string, max int) []profileServer
 			continue
 		}
 		if row["ike_phase1"] != "" || row["ike_phase2"] != "" {
-			if ikePhaseRank(row["ike_phase1"], row["ike_phase2"]) != 0 {
+			if engine.IKEPhaseRank(row["ike_phase1"], row["ike_phase2"]) != 0 {
 				continue
 			}
 		} else if row["ike"] != "real" && row["proven"] != "ike" && !strings.Contains(strings.ToLower(row["technologies"]), "ikev2") {

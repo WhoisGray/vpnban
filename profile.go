@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"crypto/sha1"
 	"crypto/x509"
 	"encoding/json"
@@ -15,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/whoisGray/vpnban/pkg/engine"
 )
 
 const defaultProfileLimit = 8
@@ -72,26 +75,26 @@ func profileServers(input, provider, remoteID string, limit int) ([]appleEndpoin
 	legacy := legacyReportProvider(report.Source)
 	servers := make([]appleEndpoint, 0, min(limit, len(report.Servers)))
 	for _, row := range report.Servers {
-		if or(row["provider"], legacy) != provider || ikePhaseRank(row["ike_phase1"], row["ike_phase2"]) != 0 {
+		if cmp.Or(row["provider"], legacy) != provider || engine.IKEPhaseRank(row["ike_phase1"], row["ike_phase2"]) != 0 {
 			continue
 		}
 		ip, err := netip.ParseAddr(row["ip"])
-		host, ok := normalizeHost(row["hostname"])
+		host, ok := engine.NormalizeHost(row["hostname"])
 		if err != nil || ip.Zone() != "" || !ok {
 			continue
 		}
 		if provider == "nordvpn" && !strings.HasSuffix(host, ".nordvpn.com") {
 			continue
 		}
-		id := or(row["ike_remote_id"], host)
+		id := cmp.Or(row["ike_remote_id"], host)
 		if provider == "vpn unlimited" && row["ike_remote_id"] == "" {
 			id = "ironnodes.com"
 		}
-		id = or(remoteID, id)
+		id = cmp.Or(remoteID, id)
 		if !validPlistText(id) {
 			return nil, errors.New("remote ID contains characters that XML cannot represent")
 		}
-		rtt, err := strconv.Atoi(or(row["ike_ms"], row["rtt_ms"]))
+		rtt, err := strconv.Atoi(cmp.Or(row["ike_ms"], row["rtt_ms"]))
 		if err != nil || rtt < 0 {
 			rtt = math.MaxInt
 		}
@@ -124,8 +127,8 @@ func makeAppleProfile(account vpnAccount, opts profileOptions) (string, int, err
 	if !validPlistText(account.Username) || !validPlistText(account.Password) {
 		return "", 0, errors.New("service credentials contain characters that XML cannot represent")
 	}
-	input := or(opts.input, defaultReport(account.Provider))
-	output := or(opts.output, account.Alias+".mobileconfig")
+	input := cmp.Or(opts.input, defaultReport(account.Provider))
+	output := cmp.Or(opts.output, account.Alias+".mobileconfig")
 	if !strings.EqualFold(filepath.Ext(output), ".mobileconfig") {
 		return "", 0, errors.New("profile output must end in .mobileconfig")
 	}

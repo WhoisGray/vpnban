@@ -105,7 +105,7 @@ func (e *Engine) GetProviders() []ProviderInfo {
 		},
 	}
 
-	for _, p := range gluetunProviders {
+	for _, p := range GluetunProviders {
 		disp := strings.Title(strings.ReplaceAll(p, "-", " "))
 		list = append(list, ProviderInfo{
 			ID:          p,
@@ -190,7 +190,7 @@ func (e *Engine) FetchServers(ctx context.Context, provider, country string, max
 		return out, nil
 	}
 
-	canon, err := canonicalProvider(provider)
+	canon, err := CanonicalProvider(provider)
 	if err != nil {
 		return nil, err
 	}
@@ -380,16 +380,16 @@ func probeUnified(ctx context.Context, pool *udpPool, prime *big.Int, scan scanP
 		return res, fmt.Sprintf("[SKIP] %s => No matching protocol", srv.Hostname)
 	}
 
-	opts := nordOpts{
-		scan:       scan,
-		ikeTimeout: 1800 * time.Millisecond,
-		tcpTimeout: 1800 * time.Millisecond,
-		ikeUser:    "health@nordvpn.com",
-		ikeID:      "nordvpn.com",
+	opts := NordOpts{
+		Scan:       scan,
+		IKETimeout: 1800 * time.Millisecond,
+		TCPTimeout: 1800 * time.Millisecond,
+		IKEUser:    "health@nordvpn.com",
+		IKEID:      "nordvpn.com",
 	}
 	if srv.Provider != "nordvpn" && srv.Provider != "" {
-		opts.ikeUser = "this is health check"
-		opts.ikeID = "ironnodes.com"
+		opts.IKEUser = "this is health check"
+		opts.IKEID = "ironnodes.com"
 	}
 
 	hit := probeServer(ctx, pool, prime, ns, opts)

@@ -136,11 +136,20 @@ func (u *udpSock) collect(ctx context.Context, ip string, port int, pkts [][]byt
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	// One retransmit at half time when nothing came back: filtered links drop packets.
+	resend := time.NewTimer(timeout / 2)
+	defer resend.Stop()
 	var got [][]byte
 	for {
 		select {
 		case <-ctx.Done():
 			return got, ctx.Err()
+		case <-resend.C:
+			if len(got) == 0 {
+				for _, p := range pkts {
+					_, _ = u.pc.WriteToUDP(p, addr)
+				}
+			}
 		case b := <-ch:
 			got = append(got, b)
 			if stop != nil && stop(got) {
