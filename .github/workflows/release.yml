@@ -19,7 +19,6 @@ jobs:
       - run: go test ./...
 
   build-cli:
-    needs: test
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -68,7 +67,6 @@ jobs:
           if-no-files-found: error
 
   build-desktop:
-    needs: test
     name: Package Desktop (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -93,7 +91,7 @@ jobs:
           fi
 
       - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1 # same as go.mod, so the build cache hits
 
       - name: Build Desktop Window App
         shell: bash
@@ -125,7 +123,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build-cli, build-desktop]
+    needs: [test, build-cli, build-desktop] # builds run beside the tests; nothing publishes unless tests pass
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
